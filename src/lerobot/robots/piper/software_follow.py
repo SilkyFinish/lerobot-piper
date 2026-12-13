@@ -1,0 +1,743 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""PiPER 5880 software teleoperation, adapted from Evo-RL HIL takeover.
+
+The recorder owns the followers. Leader SDK access is confined to the
+explicitly requested alignment worker. Otherwise both leaders are read-only.
+"""
+
+import fcntl
+import math
+import os
+import socket
+import struct
+import threading
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+from .evo_alignment import (
+    LEADER_INPUT_MARGIN_RAW,
+    POSE_TOLERANCE_RAW,
+    SIDES,
+    LeaderAlignment,
+    gripper_command,
+    pose_limit_issue,
+)
+
+SERIALS = {
+    "leftleader": "003500365746570A20383839",
+    "rightleader": "004E002F5246571520393733",
+    "leftfollower": "002100464C48570120373330",
+    "rightfollower": "002500324C48570520373330",
+}
+TARGET = (0x155, 0x156, 0x157, 0x159)
+POSE = (0x2A5, 0x2A6, 0x2A7, 0x2A8)
+DRIVES = tuple(range(0x261, 0x267))
+STATUS = 0x2A1
+LEASE = 0.70
+MAX_GAP = 0.18
+# Teaching input plausibility bound only. The output range comes from station_limits.
+MAX_LEADER_GRIPPER_TARGET_RAW = 100_000
+ROLE_QUIET_S = 0.30
+ROLE_TIMEOUT_S = 3.0
+SPEED_RATIO = 20
+LOCK = "/tmp/evo-rl-piper-openpi.lock"
+# Linux x86_64 SO_TIMESTAMPNS. Use the kernel receive time, never the drain time.
+STAMP = getattr(socket, "SO_TIMESTAMPNS", 35)
+
+
+class InhibitError(RuntimeError):
+    pass
+
+
+def verify_ports():
+    for name, serial in SERIALS.items():
+        path = Path("/sys/class/net") / name
+        if (path / "device/../serial").read_text().strip() != serial:
+            raise InhibitError(f"{name}: USB-CAN serial mismatch")
+        if (path / "operstate").read_text().strip() != "up":
+            raise InhibitError(f"{name}: link down")
+
+
+def station_limits(side):
+    from piper_sdk.piper_param.piper_param_manager import C_PiperParamManager
+
+    param = C_PiperParamManager()
+    limits = [
+        tuple(round(math.degrees(v) * 1000) for v in param.GetJointLimitParam(f"j{i}")) for i in range(1, 7)
+    ]
+    if side == "left":
+        limits[3] = (max(-97000, limits[3][0]), limits[3][1])
+    limits.append(tuple(round(v * 1e6) for v in param.GetGripperRangeParam()))
+    return limits
+
+
+class Monitor:
+    """Receive-only filtered socket. Never mirror mode, enable or teach messages."""
+
+    def __init__(self, port, ids):
+        self.port = port
+        self.frames = {}
+        self.packets = []
+        self.sock = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
+        try:
+            filters = b"".join(struct.pack("=II", i, 0xC00007FF) for i in ids)
+            self.sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER, filters)
+            self.sock.setsockopt(socket.SOL_SOCKET, STAMP, 1)
+            self.sock.bind((port,))
+            self.sock.setblocking(False)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.sock.close()
+
+    def read(self):
+        self.packets.clear()
+        for _ in range(1024):
+            try:
+                raw, anc, _, _addr = self.sock.recvmsg(16, 64)
+            except BlockingIOError:
+                return
+            if len(raw) != 16 or raw[4] != 8:
+                raise InhibitError(f"{self.port}: malformed CAN frame")
+            stamp = next(
+                (payload for level, opt, payload in anc if level == socket.SOL_SOCKET and opt == STAMP), None
+            )
+            if stamp is None:
+                raise InhibitError(f"{self.port}: missing kernel timestamp")
+            sec, ns = struct.unpack("@ll", stamp)
+            msg = struct.unpack_from("=I", raw)[0]
+            self.frames[msg] = (sec + ns * 1e-9, raw[8:])
+            if msg in TARGET:
+                self.packets.append((msg, self.frames[msg]))
+        raise InhibitError(f"{self.port}: CAN backlog")
+
+
+def position(frames, ids):
+    joints = tuple(v for mid in ids[:3] for v in struct.unpack(">ii", frames[mid][1]))
+    return (*joints, abs(struct.unpack_from(">i", frames[ids[3]][1])[0]))
+
+
+def feedback(port, frames, now):
+    for mid in (*POSE, STATUS, *DRIVES):
+        if mid not in frames or not 0 <= now - frames[mid][0] <= (0.25 if mid in DRIVES else 0.10):
+            raise InhibitError(f"{port}: stale RX {mid:#x}")
+    if frames[POSE[3]][1][6] & 0x3F:
+        raise InhibitError(f"{port}: gripper fault {frames[POSE[3]][1].hex()}")
+    status = frames[STATUS][1]
+    if status[0] not in (0, 1) or status[1] or status[3] not in (0, 2) or any(status[6:]):
+        raise InhibitError(f"{port}: mode / teaching / fault {status.hex()}")
+    drives = tuple(frames[m][1][5] for m in DRIVES)
+    if any(v & 0xBF for v in drives):
+        raise InhibitError(f"{port}: drive fault {drives}")
+    return position(frames, POSE), status[:3] == bytes((1, 0, 1)), drives
+
+
+class AbsoluteTargets:
+    """Evo-RL _PassivePiperLeader semantics with kernel RX timestamps.
+
+    Each channel has its own first-target check and freshness. Neither a pause
+    nor a slow drive ever changes the absolute mapping.
+    """
+
+    joint_catch_up_deg_s = 50.0
+    target_timeout_s = 0.5
+    max_lead_mdeg = 5000
+    stall_time_s = 0.30
+
+    def __init__(self, limits):
+        self.limits = limits
+        self.last = [None] * 7
+        self.targets = [None] * 7
+        self.raw = [None] * 7
+        self.samples = [None] * 7
+        self.catching_up = [True] * 7
+        self.unverified = set(range(7))
+        self.count = 0
+        self.state = "waiting"
+        self.pose = None
+        self.progress = [None] * 6
+        self.pending_refs = [[] for _ in range(6)]
+
+    def start_following(self, seed, after):
+        self.pose = list(seed)
+        self.after = after
+        self.last_action = after
+
+    def _accept(self, axis, value, stamp, actual):
+        low, high = self.limits[axis]
+        self.raw[axis] = value
+        if axis == 6:
+            if not 0 <= value <= MAX_LEADER_GRIPPER_TARGET_RAW:
+                raise InhibitError(f"主臂夹爪目标异常 {value / 1000:.3f} mm，输入范围为 0–100 mm")
+            # Show the raw input, but compare like with like: both handover and
+            # displacement checks must use the actual, bounded output target.
+            value = gripper_command(value, self.limits)
+        elif not low - LEADER_INPUT_MARGIN_RAW <= value <= high + LEADER_INPUT_MARGIN_RAW:
+            raise InhibitError(f"主臂 J{axis + 1} 目标 {value / 1000:.3f}° 超出允许范围")
+        self.samples[axis] = stamp
+        if axis in self.unverified:
+            if abs(value - self.pose[axis]) > POSE_TOLERANCE_RAW:
+                return False
+            self.unverified.remove(axis)
+        previous = self.last[axis]
+        if previous is None or stamp - previous > self.target_timeout_s:
+            self.catching_up[axis] = True
+            self.pose[axis] = actual
+            if axis < 6:
+                self.progress[axis] = None
+                self.pending_refs[axis].clear()
+            if axis == 6 and abs(value - actual) > 12000:
+                raise InhibitError("夹爪恢复时开度突变，请重新对齐")
+        elif abs(value - self.targets[axis]) > 12000:
+            raise InhibitError(f"Axis {axis + 1}: sudden leader displacement")
+        self.targets[axis] = min(high, max(low, value))
+        self.last[axis] = stamp
+        return True
+
+    def _joint_goal(self, i, actual, elapsed, now):
+        """Preserve the 5 degree envelope for BOTH issued and proposed references."""
+        previous = self.pose[i]
+        target = self.targets[i]
+        lag = previous - actual
+        detail = (
+            f"J{i + 1} 主目标 {target / 1000:.2f}°，上次指令 {previous / 1000:.2f}°，"
+            f"从臂反馈 {actual / 1000:.2f}°"
+        )
+        # The follower is already outside the envelope on a committed setpoint.
+        if abs(lag) > self.max_lead_mdeg:
+            raise InhibitError(f"{detail}，已发指令跟踪误差 {lag / 1000:+.2f}° 超过 5°")
+
+        # A new leader sample is only a request. Re-enter the same Evo-RL
+        # catch-up ramp used on takeover instead of committing an excessive step.
+        # On reversal the follower may still be travelling toward a prior
+        # reference. Bound the new command against those points as well as
+        # measured feedback, without delaying axes which already arrived.
+        pending = self.pending_refs[i]
+        pending[:] = [
+            (t, v, sign) for t, v, sign in pending if now - t <= MAX_GAP and (v - actual) * sign > 0
+        ]
+        positions = [actual, *(v for _, v, _ in pending)]
+        lower = max(positions) - self.max_lead_mdeg
+        upper = min(positions) + self.max_lead_mdeg
+        goal = target
+        if self.catching_up[i] or not lower <= target <= upper:
+            step = round(self.joint_catch_up_deg_s * 1000 * min(elapsed, 0.05))
+            goal = previous + max(-step, min(step, target - previous))
+            if not lower <= goal <= upper:
+                goal = previous
+            self.catching_up[i] = goal != target
+
+        # Repeatedly waiting on the same setpoint must not mask a stalled drive.
+        # Require measured progress in the commanded direction, not new leader RX.
+        progress = self.progress[i]
+        if abs(lag) < 2000 or lag * (goal - actual) <= 0 or abs(goal - actual) < 2000:
+            self.progress[i] = None
+        else:
+            direction = 1 if lag > 0 else -1
+            if progress is None or progress[0] != direction or (actual - progress[1]) * direction >= 250:
+                self.progress[i] = (direction, actual, now)
+            elif now - progress[2] >= self.stall_time_s:
+                raise InhibitError(f"{detail}，从臂持续 {self.stall_time_s:.2f} 秒未有效跟进")
+
+        if abs(goal - actual) > self.max_lead_mdeg:
+            raise InhibitError(f"{detail}，下一指令超出 5° 限制")
+        if goal != previous and goal != actual:
+            pending.append((now, goal, 1 if goal > actual else -1))
+        return goal
+
+    def plan(self, frames, actual, now, packets=None):
+        elapsed = now - self.last_action
+        if not 0 <= elapsed <= MAX_GAP:
+            raise InhibitError("Control clock discontinuity")
+        self.last_action = now
+        accepted = False
+        # Validate the first frame in the batch, even if it is superseded
+        # before the camera tick. Do not lose a valid handover on fast inputs.
+        if packets is None:
+            packets = [(mid, frames[mid]) for mid in TARGET if mid in frames]
+        for mid, (stamp, data) in packets:
+            index = TARGET.index(mid)
+            if stamp <= self.after or not 0 <= now - stamp <= 0.10:
+                continue
+            values = struct.unpack(">ii", data)
+            if index == 3:
+                values = (abs(values[0]),)
+            for i, goal in enumerate(values, index * 2):
+                if self.samples[i] is None or stamp > self.samples[i]:
+                    accepted |= self._accept(i, goal, stamp, actual[i])
+        self.count += int(accepted)
+        moved = set()
+        self.state = "waiting"
+        for i, received in enumerate(self.last):
+            if received is None or now - received > self.target_timeout_s:
+                self.catching_up[i] = True
+                # JointCtrl always includes six joints. Hold a silent axis at feedback.
+                if i < 6 and received is not None:
+                    self.pose[i] = actual[i]
+                    self.progress[i] = None
+                continue
+            self.state = "tracking"
+            goal = self.targets[i]
+            previous = self.pose[i]
+            if i < 6:
+                goal = self._joint_goal(i, actual[i], elapsed, now)
+            # Send a fresh gripper opening directly. Object contact can prevent
+            # full closure, so joint tracking-error checks do not apply to it.
+            if goal != previous:
+                self.pose[i] = goal
+                moved.add(i)
+        if not moved:
+            return None
+        joints = None
+        if moved - {6}:
+            joints = tuple(actual[i] if i in self.unverified else self.pose[i] for i in range(6))
+        return joints, self.pose[6] if 6 in moved else None
+
+    def display(self, now):
+        return [
+            self.raw[i] if t is not None and 0 <= now - t <= self.target_timeout_s else None
+            for i, t in enumerate(self.samples)
+        ]
+
+
+def telemetry(leader, follower):
+    error = [None if a is None or b is None else a - b for a, b in zip(leader, follower, strict=True)]
+    return [[None if v is None else v / 1000 for v in row] for row in (leader, follower, error)]
+
+
+def fresh_values(frames, ids, now, timeout):
+    values = []
+    for i, mid in enumerate(ids):
+        when, data = frames.get(mid, (0, bytes(8)))
+        pair = struct.unpack(">ii", data)
+        unit = (abs(pair[0]),) if i == 3 else pair
+        values.extend(unit if 0 <= now - when <= timeout else [None] * len(unit))
+    return values
+
+
+class Lease:
+    """Only the initiating page may renew. A stale pulse cannot enable motion."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.token = None
+        self.deadline = 0.0
+
+    def claim(self, token):
+        with self.lock:
+            if not token or len(token) < 24 or self.token is not None:
+                raise InhibitError("Control session unavailable")
+            self.token = token
+            self.confirmed = False
+            self.deadline = time.monotonic() + LEASE
+
+    def renew(self, token):
+        with self.lock:
+            now = time.monotonic()
+            if not token or token != self.token or now >= self.deadline:
+                return False
+            self.confirmed = True
+            self.deadline = now + LEASE
+            return True
+
+    def revoke(self):
+        with self.lock:
+            self.token = None
+            self.deadline = 0.0
+
+    def check(self, token, require_pulse=False):
+        with self.lock:
+            if not token or token != self.token or time.monotonic() >= self.deadline:
+                raise InhibitError("Operator stopped following or heartbeat expired")
+
+            if require_pulse and not self.confirmed:
+                raise InhibitError("Waiting for operator heartbeat")
+
+
+class HomeReturn:
+    """Move the two followers from measured positions along a common smoothstep."""
+
+    def __init__(self, start, goal, tick):
+        self.goal = goal
+        self.delta = {s: tuple(y - x for x, y in zip(start[s], goal, strict=True)) for s in SIDES}
+        self.start = self.last = dict(start)
+        # Smoothstep has a peak slope of 1.5. Cap references at 15 deg/s and 10 mm/s.
+        self.duration = (
+            max(
+                4.0,
+                max(
+                    1.5 * abs(x) / (10000 if i == 6 else 15000)
+                    for pose in self.delta.values()
+                    for i, x in enumerate(pose)
+                ),
+            )
+            if any(any(pose) for pose in self.delta.values())
+            else 0.0
+        )
+        self.deadline = tick + self.duration + 5.0
+        self.previous = tick
+        self.elapsed = 0.0
+        self.progress = {}
+        self.goal_sent = None
+        self.settled_since = None
+
+    def advance(self, tick, actual, stamp):
+        """Check both sides before either write. Return None only after fresh feedback at the preset."""
+        self.elapsed += min(tick - self.previous, 0.05)
+        self.previous = tick
+        u = min(1.0, self.elapsed / self.duration) if self.duration else 1.0
+        scale = u * u * (3.0 - 2.0 * u)
+        command = {
+            s: tuple(x + round(d * scale) for x, d in zip(self.start[s], self.delta[s], strict=True))
+            for s in SIDES
+        }
+        at_home = True
+        for side in SIDES:
+            for i, x in enumerate(actual[side]):
+                key = (side, i)
+                lag = max(abs(self.last[side][i] - x), abs(command[side][i] - x))
+                if lag > 5000:
+                    self.fail(side, i, x, "跟踪偏差过大")
+                # A small stationary residual is expected at the preset. Do not let
+                # the 1.5-unit stall timer preempt the 2-unit settling window.
+                remaining = abs(self.goal[i] - x)
+                in_band = remaining <= POSE_TOLERANCE_RAW
+                finishing = in_band and abs(command[side][i] - self.goal[i]) <= POSE_TOLERANCE_RAW
+                if lag > 1500 and not finishing:
+                    since, distance = self.progress.setdefault(key, (tick, remaining))
+                    if distance - remaining >= 100:
+                        self.progress[key] = (tick, remaining)
+                    elif tick - since >= 0.40:
+                        self.fail(side, i, x, "停滞")
+                else:
+                    self.progress.pop(key, None)
+                if not in_band:
+                    at_home = False
+                    if tick >= self.deadline:
+                        self.fail(side, i, x, "未到初始位")
+        if tick >= self.deadline:
+            raise InhibitError("从臂回初始位超时，未收到连续稳定的初始位反馈")
+        if not at_home:
+            self.settled_since = None
+        elif self.goal_sent is not None and stamp > self.goal_sent:
+            if self.settled_since is None:
+                self.settled_since = stamp
+            elif stamp - self.settled_since >= 0.2:
+                return None
+        self.last = command
+        return command
+
+    @staticmethod
+    def fail(side, index, value, reason):
+        label = "左" if side == "left" else "右"
+        axis, unit = ("夹爪", " mm") if index == 6 else (f"J{index + 1}", "°")
+        raise InhibitError(f"{label}从臂 {axis} 回初始位{reason}，反馈 {value / 1000:.2f}{unit}")
+
+
+def leader_buses_quiet(inputs, now, elapsed):
+    """Wait without blocking the recorder. Silence alone never supplies a target."""
+    pending = []
+    for side in SIDES:
+        packet = inputs[side].frames.get(STATUS)
+        if packet is None:
+            continue
+        stamp, data = packet
+        age = now - stamp  # Kernel receive timestamp, not the time we drained the socket.
+        label = "左主臂" if side == "left" else "右主臂"
+        if age < 0:
+            raise InhibitError(f"{label} CAN 时间戳异常")
+        if data[1] or any(data[6:]):
+            raise InhibitError(f"{label} 切换时报告故障，0x2A1={data.hex()}")
+        if age < ROLE_QUIET_S:
+            pending.append(f"{label} 最近一帧距今 {age * 1000:.0f} ms，0x2A1={data.hex()}")
+    if pending and elapsed >= ROLE_TIMEOUT_S:
+        raise InhibitError(f"等待主臂停止发送反馈超过 {ROLE_TIMEOUT_S:g} 秒。{'。'.join(pending)}")
+    return elapsed >= ROLE_QUIET_S and not pending
+
+
+class Follow:
+    """Station-specific, deliberately separate from passive BiPiper.connect()."""
+
+    def __init__(self, robot, lease, token, home_pose):
+        self.home_pose = tuple(home_pose)
+        self.lease = lease
+        self.token = token
+        lease.check(token)
+        self.phase = "checking"
+        self.stack = ExitStack()
+        self.started = self.previous = time.monotonic()
+        self.mode_requested = {}
+        self.enabling = set()
+        self.last_drives = {}
+        self.stable = None
+        self.homing = None
+        self.alignment = None
+        self.hold = None
+        self.actual = {}
+        self.validated_at = 0.0
+        self.handover_started = None
+        self.ready_at = None
+        self.arm = {}
+        self.inputs = {}
+        self.outputs = {}
+        self.plans = {}
+        try:
+            verify_ports()
+            fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            self.stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for side in SIDES:
+                arm = robot.arms[side].piper
+                if arm.GetCanName() != side + "follower":
+                    raise InhibitError(f"{side}: unexpected follower mapping")
+                self.arm[side] = arm
+                self.inputs[side] = Monitor(side + "leader", (*TARGET, *POSE, STATUS, *DRIVES))
+                self.stack.callback(self.inputs[side].close)
+                self.outputs[side] = Monitor(side + "follower", (*POSE, STATUS, *DRIVES, *TARGET))
+                self.stack.callback(self.outputs[side].close)
+                limits = station_limits(side)
+                if (
+                    len(self.home_pose) != 7
+                    or len(limits) != 7
+                    or any(
+                        type(v) is not int or not lo <= v <= hi
+                        for v, (lo, hi) in zip(self.home_pose, limits, strict=True)
+                    )
+                ):
+                    raise InhibitError(f"{side}: 初始位配置无效或超出软件限位")
+                self.plans[side] = AbsoluteTargets(limits)
+        except BaseException:
+            self.stack.close()
+            raise
+
+    def close(self):
+        self.lease.revoke()
+        if self.alignment is not None:
+            self.alignment.join()
+        self.stack.close()
+
+    def info(self):
+        now = time.time()
+        phase = self.alignment.stage if self.phase == "sync" else self.phase
+        rows = []
+        blocked = []
+        for s in SIDES:
+            p = self.plans[s]
+            if phase == "active":
+                leader = p.display(now)
+                blocked.append([i for i in sorted(p.unverified) if leader[i] is not None])
+            else:
+                leader = fresh_values(self.inputs[s].frames, POSE, now, 0.12)
+                blocked.append([])
+            rows.append(telemetry(leader, self.actual.get(s, [None] * 7)))
+        return {
+            "phase": phase,
+            "sides": [[self.plans[s].state, self.plans[s].count] for s in SIDES],
+            "blocked": blocked,
+            "rows": rows,
+        }
+
+    def confirm(self, token):
+        self.lease.check(token, require_pulse=True)
+        if self.phase != "sync" or self.alignment.stage != "aligned":
+            raise InhibitError("尚未完成回初始位和对齐")
+        self.alignment.confirm()
+
+    def guard(self):
+        self.lease.check(self.token, require_pulse=True)
+        if time.monotonic() - self.validated_at > 0.10:
+            raise InhibitError("Follower feedback interrupted during alignment")
+
+    def check_hold(self):
+        for s in SIDES:
+            for i, (x, y) in enumerate(zip(self.actual[s], self.hold[s], strict=True)):
+                if abs(x - y) > POSE_TOLERANCE_RAW:
+                    label = "左" if s == "left" else "右"
+                    axis, unit = ("夹爪", " mm") if i == 6 else (f"J{i + 1}", "°")
+                    raise InhibitError(
+                        f"{label}从臂 {axis} 偏离对齐参考位，参考 {y / 1000:.2f}{unit}，"
+                        f"反馈 {x / 1000:.2f}{unit}，偏差 {(x - y) / 1000:+.2f}{unit}"
+                    )
+
+    def write(self, side, method, *args):
+        self.lease.check(self.token, require_pulse=True)
+        if time.monotonic() - self.previous > 0.10:
+            raise InhibitError("Control cycle exceeded deadline")
+        getattr(self.arm[side], method)(*args)
+
+    def write_gripper(self, side, width):
+        value = gripper_command(width, self.plans[side].limits)
+        self.write(side, "GripperCtrl", value, 500, 1, 0)
+
+    def setup(self, state, tick):
+        if tick - self.started > 6:
+            raise InhibitError("CAN control or drive enable timeout")
+        if any(any(m in out.frames for m in TARGET) for out in self.outputs.values()):
+            raise InhibitError("Follower bus already receiving motion targets")
+        if self.phase == "checking":
+            for side in SIDES:
+                _, _, drives = state[side]
+                if any(drives) and not (all(drives) and state[side][1]):
+                    raise InhibitError(f"{side}: unexpected drive state, check other controller")
+            self.phase = "arming"
+        for side in SIDES:
+            _, mode, drives = state[side]
+            if any(a and not b for a, b in zip(self.last_drives.get(side, drives), drives, strict=True)):
+                raise InhibitError(f"{side}: drive lost enable")
+            self.last_drives[side] = drives
+            if side in self.enabling and not mode:
+                raise InhibitError(f"{side}: mode changed during enable")
+        if any(not state[s][1] or s not in self.mode_requested for s in SIDES):
+            for side in SIDES:
+                if tick - self.mode_requested.get(side, -10) >= 0.2:
+                    self.write(side, "MotionCtrl_2", 1, 1, SPEED_RATIO, 0)
+                    self.mode_requested[side] = tick
+            return
+        if not all(all(state[s][2]) for s in SIDES):
+            for side in SIDES:
+                if not all(state[side][2]) and side not in self.enabling:
+                    self.write(side, "EnableArm", 7)
+                    self.enabling.add(side)
+            return
+        if self.stable is None:
+            for side in self.enabling:
+                self.write(side, "MotionCtrl_2", 1, 1, SPEED_RATIO, 0)
+            self.stable = tick
+        elif tick - self.stable >= 0.4:
+            self.hold = dict(self.actual)
+            for side in SIDES:
+                pose = self.hold[side]
+                self.write(side, "JointCtrl", *pose[:6])
+                self.write_gripper(side, pose[6])
+            self.phase = "holding"
+            self.held_at = tick
+
+    def home_step(self, tick):
+        ramp = self.homing
+        stamp = min(out.frames[mid][0] for out in self.outputs.values() for mid in POSE)
+        command = ramp.advance(tick, self.actual, stamp)
+        if command is not None:
+            for side, pose in command.items():
+                self.write(side, "JointCtrl", *pose[:6])
+                self.write_gripper(side, pose[6])
+            if ramp.goal_sent is None and ramp.elapsed >= ramp.duration:
+                ramp.goal_sent = time.time()
+            return
+
+        # The leaders use the same preset, never residual follower error.
+        self.hold = dict.fromkeys(SIDES, self.home_pose)
+        self.validated_at = tick
+        self.guard()
+        limits = {s: p.limits for s, p in self.plans.items()}
+        self.alignment = LeaderAlignment(self.guard, lambda: self.actual, self.hold, limits)
+        self.alignment.start()
+        self.phase = "sync"
+
+    def step(self):
+        self.lease.check(self.token)
+        tick = time.monotonic()
+        if tick - self.previous > MAX_GAP:
+            raise InhibitError("Sampling stalled")
+        self.previous = tick
+        for reader in (*self.inputs.values(), *self.outputs.values()):
+            reader.read()
+        now = time.time()
+        if self.phase == "checking":
+            if not leader_buses_quiet(self.inputs, now, tick - self.started):
+                return
+            # Retire only the transition history. New feedback still stops arming.
+            for reader in self.inputs.values():
+                reader.frames.pop(STATUS, None)
+        state = {}
+        for side in SIDES:
+            if self.phase in ("arming", "holding", "homing") and STATUS in self.inputs[side].frames:
+                raise InhibitError(f"{side}: unexpected follower feedback on leader bus")
+            state[side] = feedback(side, self.outputs[side].frames, now)
+            issue = pose_limit_issue(state[side][0], self.plans[side].limits)
+            if issue:
+                label = "左从臂" if side == "left" else "右从臂"
+                raise InhibitError(f"{label} 位置越界。{issue}")
+        self.actual = {s: state[s][0] for s in SIDES}
+        if self.phase in ("checking", "arming"):
+            self.setup(state, tick)
+            return
+        for side, (_, mode, drives) in state.items():
+            if not mode or not all(drives):
+                raise InhibitError(f"{side}: lost CAN mode or drive enable")
+            if self.phase != "holding" and not self.outputs[side].frames[POSE[-1]][1][6] & 0x40:
+                raise InhibitError(f"{side}: gripper lost enable")
+        if self.phase == "homing":
+            self.home_step(tick)
+            return
+        if self.phase != "active":
+            self.check_hold()
+            self.validated_at = tick
+            grippers = {s: bool(self.outputs[s].frames[POSE[-1]][1][6] & 0x40) for s in SIDES}
+            if self.phase == "holding":
+                if not all(grippers.values()):
+                    if tick - self.held_at > 3:
+                        raise InhibitError(f"夹爪未确认使能 {grippers}")
+                    for side in SIDES:
+                        if not grippers[side]:
+                            self.write_gripper(side, self.hold[side][6])
+                    return
+                if tick - self.held_at >= 0.2:
+                    self.homing = HomeReturn(self.actual, self.home_pose, tick)
+                    self.phase = "homing"
+                return
+            worker = self.alignment
+            if worker.is_alive():
+                return
+            if worker.error:
+                raise InhibitError(str(worker.error)) from worker.error
+            if not worker.approved.is_set() or worker.returned_at is None:
+                raise InhibitError("主臂未交还示教模式")
+            # A late FC status restarts the quiet window, not the entire session.
+            # The recorder keeps checking the lease, drive health and follower pose.
+            if self.handover_started is None:
+                self.handover_started = tick
+            if not leader_buses_quiet(self.inputs, now, tick - self.handover_started):
+                return
+            # Admit both sides together. Ignore queued FC commands, socket echoes
+            # and all targets stamped before the end of the transition.
+            for side in SIDES:
+                self.plans[side].start_following(self.actual[side], now)
+            self.ready_at = now
+            self.phase = "active"
+            return
+        commands = {}
+        for side in SIDES:
+            frames = self.inputs[side].frames
+            if frames.get(STATUS, (0,))[0] > self.ready_at:
+                raise InhibitError(f"{side}: 主臂角色异常")
+            try:
+                commands[side] = self.plans[side].plan(
+                    frames, self.actual[side], now, self.inputs[side].packets
+                )
+            except InhibitError as exc:
+                label = "左臂" if side == "left" else "右臂"
+                raise InhibitError(f"{label} {exc}") from exc
+        for side, command in commands.items():
+            if command is None:
+                continue
+            joints, gripper = command
+            if joints is not None:
+                self.write(side, "JointCtrl", *joints)
+            if gripper is not None:
+                self.write_gripper(side, gripper)

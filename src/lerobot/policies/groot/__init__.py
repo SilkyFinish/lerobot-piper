@@ -15,7 +15,18 @@
 # limitations under the License.
 
 from .configuration_groot import GrootConfig
-from .modeling_groot import GrootPolicy
-from .processor_groot import make_groot_pre_post_processors
 
 __all__ = ["GrootConfig", "GrootPolicy", "make_groot_pre_post_processors"]
+
+
+def __getattr__(name: str):
+    # Recording needs only the registered config. Load model dependencies on demand.
+    if name == "GrootPolicy":
+        from .modeling_groot import GrootPolicy
+
+        return GrootPolicy
+    if name == "make_groot_pre_post_processors":
+        from .processor_groot import make_groot_pre_post_processors
+
+        return make_groot_pre_post_processors
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

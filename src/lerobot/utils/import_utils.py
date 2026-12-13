@@ -16,6 +16,7 @@
 import importlib
 import importlib.metadata
 import logging
+import os
 from typing import Any
 
 from draccus.choice_types import ChoiceRegistry
@@ -69,7 +70,7 @@ def is_package_available(
         return package_exists
 
 
-_transformers_available = is_package_available("transformers")
+_transformers_available = os.getenv("LEROBOT_SKIP_TRANSFORMERS") != "1" and is_package_available("transformers")
 _peft_available = is_package_available("peft")
 _scipy_available = is_package_available("scipy")
 _reachy2_sdk_available = is_package_available("reachy2_sdk")

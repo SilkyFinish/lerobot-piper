@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MEM / 双臂示范采集</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--green:#72e5bf;--muted:#9baeb9;--line:#30404b;--ink:#e6f0f5}
+body{margin:0;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;background:#0b1117;color:var(--ink)}
+main{width:min(1190px,94%);margin:auto;padding:20px 0}
+header,.bar,.between,.row{display:flex;align-items:center;gap:12px}
+header,.between{justify-content:space-between}
+header{margin-bottom:20px;flex-wrap:wrap}
+h1,h2,p{margin:0}
+h1{font-size:20px;font-weight:600}
+h2{font-size:16px;font-weight:600}
+small,label,.hint{font-size:13px;color:var(--muted)}
+.brand{color:var(--green);font:bold 20px monospace;letter-spacing:2px;border-right:1px solid var(--line);padding-right:16px}
+button,input,textarea{font:inherit;color:inherit;border:1px solid #3a4c58;border-radius:9px;background:#202e38;padding:9px 16px}
+button{font-weight:600;cursor:pointer;white-space:nowrap;transition:background .15s}
+button:hover:not(:disabled){background:#354956}
+button:disabled{opacity:.4;cursor:default}
+button.go{color:#092b23;background:var(--green);border-color:transparent}
+button.go:hover:not(:disabled){background:#a0f8d7}
+button.danger{color:#ffbc9f}
+#grid{display:grid;grid-template-columns:minmax(0,1.62fr) minmax(345px,1fr);gap:18px;align-items:start}
+.box{border:1px solid var(--line);background:#141e27;border-radius:15px;overflow:hidden}
+.panel{padding:19px}
+.stack{display:grid;gap:15px;min-width:0}
+.video{position:relative;aspect-ratio:4/3;background:#070c11;display:grid;place-items:center}
+#picture{position:absolute;width:100%;height:100%;object-fit:contain}
+#waiting{color:var(--muted);text-align:center}
+.overlay{position:absolute;inset:15px 16px auto}
+.chip{border-radius:7px;padding:5px 10px;background:#081017dd;color:#c7d4dd;font:600 13px/1.6 monospace}
+[data-mode=recording] #mode{background:#b93242;color:white}
+[data-mode=ready] #mode{color:var(--green)}
+[data-mode=review] #mode{color:#ffcb86}
+[data-mode=error] #mode{color:#ffaaaa}
+.foot{padding:11px 17px}
+textarea{margin-top:6px;background:#0c151c;resize:vertical;min-height:74px;width:100%;padding:10px 12px}
+textarea:focus{outline:1px solid var(--green)}
+textarea:disabled{color:#c3cfd6}
+.stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:15px 0}
+.stats b{display:block;font:500 25px/1.5 Consolas,monospace}
+meter,progress{width:100%;height:5px;accent-color:var(--green);display:block;margin-bottom:16px}
+.row button{flex:1}
+.row+.row{margin-top:9px}
+#note{font-size:13px;min-height:24px;color:var(--green);overflow-wrap:anywhere;margin-top:12px}
+#note.warn{color:#ffd1a8}
+a{color:var(--green)}
+code{font:13px/1.6 Consolas,monospace;color:#bacece;overflow-wrap:anywhere}
+#joints{display:grid;grid-template-columns:auto repeat(7,1fr);text-align:center;font:14px/2.25 Consolas,monospace;margin-top:8px;gap:2px}
+#joints span:nth-child(-n+8){color:var(--muted);font-size:12px}
+#joints span:nth-child(8n+1){text-align:left;font-family:sans-serif;font-weight:bold}
+#joints span:nth-child(8n){color:var(--green)}
+#new{padding:3px 9px;font-size:13px}
+#disk{margin-top:8px}
+@media(max-width:930px){#grid{grid-template-columns:1fr}main{max-width:720px}.panel{padding:15px}#joints{font-size:12px}#grid>.stack:first-child{display:contents}.telemetry{order:3}.foot{font-size:12px;flex-wrap:wrap}h1{font-size:18px}}
+#drive{position:sticky;top:6px;z-index:4}
+#drive[data-on]{border-color:#ecac5d}
+#phase{color:var(--green)}
+#drive[data-on] #phase{color:#ffc686}
+#halt:not(:disabled){background:#ae3437;border-color:#ec7376;color:white}
+#halt:hover:not(:disabled){background:#c74445}
+#sides{display:block;margin:6px 0}
+#drive .row{margin:8px 0}
+#drive button{padding:9px}
+#armDialog{width:min(440px,92%);padding:24px;background:#16222d;border:1px solid #526370;border-radius:16px;color:var(--ink)}
+#armDialog::backdrop{background:#050a0fc4}
+#armDialog p{margin:12px 0}
+#armDialog .row{margin-top:20px}
+#armConfirm{background:#ffc47c;color:#33210d;border-color:transparent}
+#armNote{font-size:13px;color:#ffbf95;overflow-wrap:anywhere}
+#armNote:not(:empty){margin:9px 0}
+#joints{grid-template-columns:62px repeat(7,minmax(51px,1fr));overflow-x:auto}
+#joints .diff{color:#93b0c0}
+#joints .large{color:#ffc47c}
+#joints .top{border-top:1px solid var(--line)}
+#home_preset:not(:disabled),#follow:not(:disabled){color:var(--green);border-color:var(--green)}
+#sides{white-space:pre-line}
+</style>
+<dialog id="armDialog" aria-labelledby="armTitle">
+  <h2 id="armTitle">返回初始位</h2>
+  <p id="armDetail"></p>
+  <p>请确认工作区无人、实体急停可用、未在示教回放、无其他控制程序，且设备支持 Piper V2 接口。</p>
+  <p class="hint">开启后请保持本页在前台。按 Esc 可停止下发目标，电机可能仍保持使能。</p>
+  <div class="row"><button id="armCancel" autofocus>取消</button><button id="armConfirm">确认开启</button></div>
+</dialog>
+<main>
+<header>
+ <div class="bar"><span class="brand">MEM</span><h1>双臂示范采集</h1></div>
+ <div class="bar"><small id="net">正在连接服务</small><button id="connect" disabled>连接设备</button></div>
+</header>
+<div id="grid">
+ <div class="stack">
+  <section class="box">
+   <div class="video">
+    <div id="waiting">连接设备后显示俯视画面<br><small>预览期间不会录制</small></div>
+    <img id="picture" hidden alt="俯视相机实时画面">
+    <div class="overlay between"><span class="chip" id="mode">未连接</span><span class="chip" id="fps">-- Hz</span></div>
+   </div>
+   <div class="between foot"><strong>俯视相机</strong><small id="camera">RealSense D435i</small></div>
+  </section>
+  <section class="panel box telemetry">
+   <div class="between"><h2>主从对比</h2><small>关节 ° · 夹爪 mm · 差值 = 主 − 从</small></div>
+   <div id="joints"></div><small id="leaders"></small><br><small id="targets"></small>
+  </section>
+ </div>
+ <div class="stack">
+  <section id="drive" class="panel box">
+   <div class="between"><h2>双臂软件跟随</h2><strong id="phase">未开启</strong></div>
+   <small id="sides">连接后可确认回初始位</small>
+   <div class="row"><button id="home_preset" disabled>① 返回初始位</button><button id="follow" disabled>② 开启跟随</button></div>
+   <div class="row"><button id="halt" disabled>停止回初始位或跟随 · Esc</button></div>
+   <p id="armNote" role="status"></p>
+   <p class="hint">绝对关节角与连续夹爪开度。停止后电机可能仍使能，软件停止不能代替急停。</p>
+  </section>
+  <section class="panel box">
+   <div class="between"><h2>录制控制</h2><small>目标 30 FPS</small></div>
+   <div class="stats">
+    <div><small>已保存</small><b id="count">0</b></div>
+    <div><small>本段时长</small><b id="elapsed">00:00</b></div>
+    <div><small>有效帧</small><b id="frames">0</b></div>
+   </div>
+   <progress id="progress" max="120" value="0"></progress>
+   <label for="task">任务描述</label>
+   <textarea id="task" rows="2" maxlength="300" placeholder="输入本组示范的任务，例如将胶带放进盘子"></textarea>
+   <div class="row" style="margin-top:10px"><button class="go" id="start" disabled>开始录制</button><button id="save" disabled>保存本段</button></div>
+   <div class="row"><button id="retry" disabled>重新录制</button><button class="danger" id="discard" disabled>放弃本段</button></div>
+   <p id="note" role="status"></p>
+  </section>
+  <section class="panel box">
+   <div class="between"><h2>当前数据集</h2><button id="new" disabled>新建数据集</button></div>
+   <div id="disk"><code id="path"></code></div>
+  </section>
+  <section class="panel box">
+   <h2>采集说明</h2>
+   <p class="hint" style="margin-top:8px">默认只读。预览为低帧率，保存原始分辨率的彩色视频和 14 维关节与夹爪数据。</p>
+   <p class="hint" style="margin-top:8px">保持本页在前台。停止或保存会结束跟随。跟随采集重录前请重新回初始位并开启跟随。最长录制 120 秒。停止后可保存或重录。请在关闭服务前保存，已保存的示范不会被重录覆盖。</p>
+  </section>
+ </div>
+</div>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const modes={offline:"未连接",connecting:"正在连接",ready:"实时预览",recording:"录制中",review:"待保存",saving:"正在写入",error:"采集异常"};
+let current, pending=null, online=false;
+let owner="",seen=0,sending=false;
+const request=(op,token="")=>fetch("/control",{method:"POST",keepalive:op==="halt",
+  headers:{"Content-Type":"application/json"},body:JSON.stringify({op,token,version:0}),
+  signal:AbortSignal.timeout(500)});
+const armDialog=el("armDialog");
+let requestedVersion=null,requestedOp=null,requestedHome="";
+function homeText(s){
+  if(!s?.home_pose)return "请刷新页面获取初始位。";
+  const q=s.home_pose.map(x=>(x/1000).toFixed(3));
+  return "四台臂使用相同的关节角。J1–J6 依次为 "+q.slice(0,6).join("°、")+"°，四只夹爪会张开到 "+q[6]+" mm。";
+}
+function report(reason){el("armNote").textContent=reason}
+function cancelArm(reason=""){
+  if(armDialog.open)armDialog.close();
+  requestedVersion=null;requestedOp=null;requestedHome="";
+  if(reason)report(reason);
+}
+function halt(reason="已请求停止下发新目标。"){
+  report(reason);
+  owner="";
+  request("halt").catch(()=>{});
+}
+function leave(reason){
+  if(armDialog.open)cancelArm(reason);
+  if(owner)halt(reason);
+}
+el("halt").onclick=()=>halt();
+window.addEventListener("keydown",e=>{
+  if(e.key==="Escape" && !e.repeat){
+    if(armDialog.open)cancelArm();
+    if(owner||current?.follow)halt();
+  }
+});
+window.addEventListener("pagehide",()=>leave("页面已关闭。"));
+window.addEventListener("blur",()=>leave("窗口失去焦点，已取消回初始位或跟随。"));
+document.addEventListener("visibilitychange",()=>{if(document.hidden)leave("页面已隐藏，已取消回初始位或跟随。")});
+async function pulse(){
+  if(!owner||sending)return;
+  if(!online||document.hidden||performance.now()-seen>600){halt("预览更新中断，已停止回初始位或跟随。");return}
+  const key=owner;
+  sending=true;
+  try{
+    if(!(await request("pulse",key)).ok)throw Error();
+  }catch{if(key===owner)halt("控制心跳未获确认，请检查服务状态。")}
+  finally{sending=false}
+}
+setInterval(pulse,140);
+function controls(){
+  const s=current||{}, m=s.mode, take=["recording","review"].includes(m);
+  const locked=!online || pending!==null;
+  el("connect").disabled=locked||!["offline","ready"].includes(m);
+  el("connect").textContent=m==="offline"?"连接设备":"断开设备";
+  el("start").textContent=m==="recording"?"停止录制":"开始录制";
+  el("start").disabled=locked||!(m==="recording"||(m==="ready"&&s.jpg&&el("task").value.trim()));
+  el("save").disabled=locked||!take||s.frames<2;
+  el("discard").disabled=locked||!take;
+  el("retry").disabled=locked||!take||!s.connected;
+  el("new").disabled=locked||!["offline","ready"].includes(m)||!s.task;
+  const f=s.follow, on=!!f||!!owner;
+  el("drive").toggleAttribute("data-on",on);
+  el("home_preset").disabled=on||locked||m!=="ready"||!s.jpg||!s.home_pose;
+  el("follow").disabled=locked||!owner||m!=="ready"||f?.phase!=="aligned";
+  el("halt").disabled=!on;
+  const phases={checking:"检查中",arming:"从臂使能",holding:"核验起点",homing:"从臂回初始位中",standby:"主臂切换中",enabling:"主臂使能",aligning:"主臂回初始位中",aligned:"等待接管",handover:"正在切回示教",active:"已开启"};
+  el("phase").textContent=!online?"状态未知":f?phases[f.phase]||"处理中":owner?"请求中":"未开启";
+  let hint="先返回初始位，再开启跟随。"+homeText(s);
+  if(f)hint="先从臂、后主臂。请远离全部机械臂和夹爪，等待回初始位完成。";
+  if(f?.phase==="aligned")hint="初始位已核验。请在 45 秒内确认跟随，继续保持工作区无人。";
+  if(f?.phase==="handover")hint="正在等待左右主臂结束反馈。保持双手离开主臂，显示“已开启”后再操作。";
+  if(f?.phase==="active"){
+    hint=f.sides.map(([state,n],i)=>{
+      const axes=f.blocked[i].map(a=>a===6?"夹爪":"J"+(a+1));
+      return (i?"右":"左")+" · "+(state==="tracking"?"跟随中":"等新目标")+" ("+n+")"+(axes.length?"  首帧偏差过大，保持 "+axes.join("、"):"");
+    }).join("\n");
+  }
+  el("sides").textContent=hint;
+  if(on){
+    for(const id of ["connect","new","discard","retry"])el(id).disabled=true;
+    if(m!=="recording"&&(!owner||f?.phase!=="active"))el("start").disabled=true;
+  }
+  el("task").disabled=Boolean(s.task)||take||locked;
+}
+function draw(s){
+  if(pending!==null&&s.version>pending)pending=null;
+  if(s.task)el("task").value=s.task;
+  else if(current?.task)el("task").value="";
+  seen=performance.now();
+  if(!s.follow && pending===null)owner="";
+  current=s;
+  if(armDialog.open && (s.version!==requestedVersion||requestedHome!==JSON.stringify(s.home_pose)||s.mode!=="ready"||!s.jpg||!canRequest(requestedOp,s))){
+    cancelArm("设备状态已变化，请重新检查。");
+  }
+  if(!s.follow && !owner && s.message && /^(跟随未开启|已停止下发|返回初始位未启动)/.test(s.message)){
+    if(!s.message.includes("Operator stopped")||!el("armNote").textContent)report(s.message);
+  }
+  document.body.dataset.mode=s.mode;
+  el("net").textContent="采集服务在线";
+  el("mode").textContent=modes[s.mode];
+  el("fps").textContent=s.fps?s.fps.toFixed(1)+" Hz":"-- Hz";
+  el("picture").hidden=!s.jpg;
+  el("waiting").hidden=!!s.jpg;
+  if(s.jpg)el("picture").src="data:image/jpeg;base64,"+s.jpg;
+  el("camera").textContent="D435i / "+s.serial+" / 640 × 480";
+  for(const id of ["count","frames","path"])el(id).textContent=s[id];
+  el("elapsed").textContent=[Math.floor(s.elapsed/60),Math.floor(s.elapsed%60)].map(v=>String(v).padStart(2,"0")).join(":");
+  el("progress").value=s.elapsed;
+  el("note").className=s.message&&!s.message.startsWith("已保存")?"warn":"";
+  el("note").textContent=s.message||({ready:"请确认双臂与夹爪反馈后再开始。",recording:"正在采集，保存时自动停止。",review:"本段已停止，画面仍为实时预览。",offline:"请先连接设备。",connecting:"正在等待相机与双臂反馈。",saving:"写入中，请勿退出服务。"}[s.mode]||"");
+  el("leaders").textContent="\u4e3b\u81c2 CAN \u63a5\u6536     \u5de6 "+(s.leaders[0]??"--")+"  /  \u53f3 "+(s.leaders[1]??"--")+"  \u5e27/\u79d2";
+  const label=t=>t==null?"未收到":t<0.5?"实时":Math.ceil(t)+" 秒前";
+  el("targets").textContent=(s.targets||[]).map((a,i)=>{
+    const joint=a.slice(0,3);
+    const age=joint.includes(null)?null:Math.max(...joint);
+    return (i?"右":"左")+"主臂 · 关节 "+label(age)+" / 夹爪 "+label(a[3]);
+  }).join("　　");
+  const rows=s.follow?.rows||s.preview_rows||[];
+  const cells=[];
+  function row(label,values,style=""){
+    for(const [j,v] of [label,...values].entries()){
+      const n=document.createElement("span");
+      n.textContent=v==null?"—":typeof v==="number"?v.toFixed(1):v;
+      n.className=style+(j&&style==="diff"&&Math.abs(v)>2?" large":"");
+      cells.push(n);
+    }
+  }
+  row("",["J1","J2","J3","J4","J5","J6","夹爪"]);
+  for(const side of [0,1]){
+    const label=side?"右":"左", blank=Array(7).fill(null);
+    const [leader,actual,diff]=rows[side]||[blank,blank,blank];
+    row(label+(s.follow&&s.follow.phase!=="active"?"主反馈":"主目标"),leader,"top");
+    row(label+"从反馈",actual);
+    row("差值",diff,"diff");
+  }
+  el("joints").replaceChildren(...cells);
+  controls();
+}
+function canRequest(op,s){
+  if(!s.home_pose||s.mode!=="ready"||!s.jpg)return false;
+  if(op==="home_preset")return !s.follow&&!owner;
+  return op==="follow"&&!!owner&&s.follow?.phase==="aligned";
+}
+async function issue(op){
+  if(!online||pending!==null)return;
+  const confirmText={retry:current.used_follow?"放弃本段，回到预览并手动重新开启跟随？":"丢弃未保存的本段并立即开始重录？",discard:"放弃当前未保存的片段？",new:"结束当前数据集并创建新任务？已保存的示范将保留。"};
+  if(confirmText[op]&&!confirm(confirmText[op]))return;
+  const enabling=op==="home_preset", motion=enabling||op==="follow";
+  if(motion){
+    if(!armDialog.open||requestedOp!==op)return;
+    if(document.hidden||!document.hasFocus()||!canRequest(op,current)||
+       requestedVersion!==current.version||requestedHome!==JSON.stringify(current.home_pose)||!current.jpg||performance.now()-seen>400){
+      cancelArm("预览未更新或窗口未激活，请检查设备状态后再确认。");return;
+    }
+    cancelArm();
+    report("");
+    if(enabling){owner=crypto.randomUUID();sending=true;}
+  }
+  const version=current.version;
+  pending=version;
+  controls();
+  try{
+    const r=await fetch("/control",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({op,version,home_pose:enabling?current.home_pose:undefined,confirmed:motion,token:motion?owner:"",task:el("task").value.trim()}),signal:AbortSignal.timeout(5000)});
+    if(!r.ok)throw Error("操作未执行，请核对页面状态。");
+  }catch(e){
+    if(motion&&owner)halt("开启请求失败，请检查设备和连接。");
+    pending=null;el("note").textContent=e.message;controls();
+  }finally{
+    if(enabling){
+      sending=false;
+      if(owner)void pulse();
+    }
+  }
+}
+function ask(op){
+  if(el(op).disabled||!canRequest(op,current))return;
+  report("");
+  requestedVersion=current.version;
+  requestedHome=JSON.stringify(current.home_pose);
+  requestedOp=op;
+  el("armTitle").textContent=op==="home_preset"?"返回初始位 · 四台臂将移动":"确认切换到手动示教";
+  el("armDetail").textContent=op==="home_preset"?
+    "先两台从臂，再两台主臂。"+homeText(current)+"请松开主臂，确认夹爪空载，左右两侧完整路径均已清空，实体急停可用。到位后需单独开启跟随。":
+    "切回示教时会等待两侧反馈停止，最长 3 秒。待显示“已开启”再接触主臂。首次目标偏差超过 2° 或 2 mm 的轴会保持原位。";
+  el("armConfirm").textContent=op==="home_preset"?"确认回初始位":"确认跟随";
+  armDialog.showModal();
+}
+el("home_preset").onclick=()=>ask("home_preset");
+el("follow").onclick=()=>ask("follow");
+el("armCancel").onclick=()=>cancelArm();
+el("armConfirm").onclick=()=>issue(requestedOp);
+el("task").oninput=controls;
+el("connect").onclick=()=>issue(current.mode==="offline"?"connect":"disconnect");
+el("start").onclick=()=>issue(current.mode==="recording"?"stop":"start");
+for(const id of ["retry","discard","save","new"])el(id).onclick=()=>issue(id);
+async function poll(){
+  try{
+    const r=await fetch("/status",{cache:"no-store",signal:AbortSignal.timeout(2500)});
+    if(!r.ok)throw Error();
+    const data=await r.json();
+    if(!online)pending=null;
+    online=true;
+    draw(data);
+  }catch{
+    online=false;leave("连接中断，已取消回初始位或跟随。");
+    el("net").textContent="连接中断，正在重试";
+    el("mode").textContent="服务离线";
+    el("picture").hidden=true;
+    el("waiting").hidden=false;
+    controls();
+  }
+  setTimeout(poll,!online?1200:current?.mode==="offline"?500:100);
+}
+window.onbeforeunload=e=>{
+  if(["recording","review","saving"].includes(current?.mode)){e.preventDefault();e.returnValue=""}
+};
+poll();
+</script>
+</html>
