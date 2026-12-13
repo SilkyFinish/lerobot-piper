@@ -22,6 +22,10 @@ from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
 from ..config import RobotConfig
 
 
+def default_piper_cameras() -> dict[str, CameraConfig]:
+    return {"primary": OpenCVCameraConfig(index_or_path=12, fps=30, width=640, height=480)}
+
+
 @RobotConfig.register_subclass("piper")
 @dataclass
 class PiperConfig(RobotConfig):
@@ -70,19 +74,32 @@ class PiperConfig(RobotConfig):
     # `max_relative_target` limits the policy/replay joint target step in radians.
     max_relative_target: float | dict[str, float] | None = None
 
-    cameras: dict[str, CameraConfig] = field(
-        default_factory=lambda: {
-            "primary": OpenCVCameraConfig(
-                index_or_path=12,
-                fps=30,
-                width=640,
-                height=480,
-            ),
-            "wrist": OpenCVCameraConfig(
-                index_or_path=6,
-                fps=30,
-                width=640,
-                height=480,
-            ),
-        }
-    )
+    # Optional age limit for SocketCAN feedback. Disabled for existing single-arm setups.
+    feedback_timeout_s: float | None = None
+    cameras: dict[str, CameraConfig] = field(default_factory=default_piper_cameras)
+
+
+@RobotConfig.register_subclass("bi_piper")
+@dataclass
+class BiPiperConfig(RobotConfig):
+    """Two independent built-in leader/follower pairs, observed on their follower buses."""
+
+    left_can_name: str = "can0"
+    right_can_name: str = "can1"
+    use_external_commands: bool = True
+    record_external_actions: bool = True
+    gripper_open_threshold: int = 40_000
+    feedback_timeout_s: float = 1.0
+    cameras: dict[str, CameraConfig] = field(default_factory=default_piper_cameras)
+
+    def __post_init__(self):
+        super().__post_init__()
+        ports = (self.left_can_name, self.right_can_name)
+        if any(not port or any(char.isspace() for char in port) for port in ports) or ports[0] == ports[1]:
+            raise ValueError("bi_piper needs two distinct CAN interfaces")
+        if not self.use_external_commands or not self.record_external_actions:
+            raise ValueError("bi_piper only supports external leader/follower recording")
+        if set(self.cameras) != {"primary"}:
+            raise ValueError("bi_piper requires one shared primary camera")
+        if not 0 < self.feedback_timeout_s < float("inf"):
+            raise ValueError("feedback_timeout_s must be finite and positive")

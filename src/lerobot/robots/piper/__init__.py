@@ -14,5 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .config_piper import PiperConfig
+from .bi_piper import BiPiper
+from .config_piper import BiPiperConfig, PiperConfig
 from .piper import PIPER_GRIPPER, PIPER_JOINTS, Piper

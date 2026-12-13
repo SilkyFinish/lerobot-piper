@@ -60,6 +60,10 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
         from .reachy2 import Reachy2Robot
 
         return Reachy2Robot(config)
+    elif config.type == "bi_piper":
+        from .piper import BiPiper
+
+        return BiPiper(config)
     elif config.type == "piper":
         from .piper import Piper
 

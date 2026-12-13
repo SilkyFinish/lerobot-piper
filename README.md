@@ -24,6 +24,10 @@
 
 🤗 Comprehensive support for the open-source ecosystem to democratize physical AI.
 
+## Piper 机器人数据采集
+
+参阅[Piper 单臂与双臂遥操作采集、数据导出与训练机交接](docs/piper_to_v4_moe.md)，了解如何将 Piper 示范转换为 v4_moe 可读取的单相机数据包。
+
 ## Quick Start
 
 LeRobot can be installed directly from PyPI.

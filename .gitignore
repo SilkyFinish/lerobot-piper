@@ -177,3 +177,7 @@ outputs/
 *.urdf
 *.xml
 *.part
+
+# Local robot recordings and portable exports
+/recordings/
+/exports/

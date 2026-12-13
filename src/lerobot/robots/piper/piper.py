@@ -173,20 +173,31 @@ class Piper(Robot):
         }
         return self.send_action(action)
 
+    def _check_feedback(self, message, kind: str) -> None:
+        limit = self.config.feedback_timeout_s
+        # Piper SDK 0.6.2 copies the SocketCAN receive timestamp (Unix seconds).
+        if limit is None:
+            return
+        timestamp = message.time_stamp
+        if not 0 <= time.time() - timestamp <= limit:
+            raise TimeoutError(f"{self.config.can_name}: missing or stale Piper {kind} feedback")
+
     def _read_joint_positions(self) -> dict[str, float]:
         if self.piper is None:
             raise ConnectionError(f"{self} is not connected.")
 
-        joint_state = self.piper.GetArmJointMsgs().joint_state
-        return {
-            f"{joint}.pos": getattr(joint_state, joint) * _MILLI_DEG_TO_RAD for joint in PIPER_JOINTS
-        }
+        message = self.piper.GetArmJointMsgs()
+        self._check_feedback(message, "joint")
+        joint_state = message.joint_state
+        return {f"{joint}.pos": getattr(joint_state, joint) * _MILLI_DEG_TO_RAD for joint in PIPER_JOINTS}
 
     def _read_gripper_position(self) -> dict[str, float]:
         if self.piper is None:
             raise ConnectionError(f"{self} is not connected.")
 
-        gripper_state = self.piper.GetArmGripperMsgs().gripper_state
+        message = self.piper.GetArmGripperMsgs()
+        self._check_feedback(message, "gripper")
+        gripper_state = message.gripper_state
         threshold = self.config.gripper_open_threshold
         if threshold is None:
             threshold = (self.config.gripper_closed_position + self.config.gripper_open_position) // 2

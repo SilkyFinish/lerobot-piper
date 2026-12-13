@@ -232,6 +232,11 @@ class RecordConfig:
         # HACK: We parse again the cli args here to get the pretrained path if there was one.
         policy_path = parser.get_path_arg("policy")
 
+        if isinstance(self.robot, piper.BiPiperConfig) and (
+            self.teleop is not None or self.policy is not None or policy_path
+        ):
+            raise ValueError("bi_piper records built-in teleoperation only. Omit --teleop and --policy.")
+
         if policy_path:
             cli_overrides = parser.get_cli_overrides("policy")
 
@@ -345,7 +350,9 @@ def record_loop(
     no_action_count = 0
     timestamp = 0
     start_episode_t = time.perf_counter()
-    external_action_recording = getattr(robot, "record_external_actions", False) and policy is None and teleop is None
+    external_action_recording = (
+        getattr(robot, "record_external_actions", False) and policy is None and teleop is None
+    )
     pending_external_observation_frame = None
     pending_external_obs_processed = None
 
@@ -599,9 +606,8 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                     (recorded_episodes < cfg.dataset.num_episodes - 1) or events["rerecord_episode"]
                 ):
                     log_say("Reset the environment", cfg.play_sounds)
-                    if (
-                        hasattr(robot, "move_to_initial_position")
-                        and not getattr(robot, "use_external_commands", False)
+                    if hasattr(robot, "move_to_initial_position") and not getattr(
+                        robot, "use_external_commands", False
                     ):
                         robot.move_to_initial_position()
 
