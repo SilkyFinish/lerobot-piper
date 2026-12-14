@@ -79,9 +79,11 @@ def statistics(arrays, train_ids, fps, robot_type="piper"):
     stats = {}
     for key in ("observation.state", "action"):
         x = np.concatenate([arrays[i][key] for i in train_ids])
+        # Parquet column selection and HDF5 readback can differ in memory order.
+        # Accumulate in float64 so long float32 trajectories validate across both layouts.
         stats[key] = {
-            "mean": x.mean(0).tolist(),
-            "std": x.std(0).tolist(),
+            "mean": x.mean(0, dtype=np.float64).tolist(),
+            "std": x.std(0, dtype=np.float64).tolist(),
             "count": [len(x)],
             "min": x.min(0).tolist(),
             "max": x.max(0).tolist(),

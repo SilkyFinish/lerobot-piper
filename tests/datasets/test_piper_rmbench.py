@@ -20,6 +20,7 @@ from lerobot.datasets.piper_rmbench.portable.piper_contract import (
     RGB,
     read_json,
     rmbench_to_piper,
+    statistics,
     validate,
     vectors,
     write_json,
@@ -118,6 +119,22 @@ def recording(root, lengths=(8, 10, 9), defect=None, dual=False):
     parquet(root / "meta/episodes" / (shard + ".parquet"), episodes)
     parquet(root / "data" / (shard + ".parquet"), rows)
     return root
+
+
+def test_long_trajectory_statistics_match_across_memory_layouts():
+    # Gripper held open for most of a long episode. Float32 reductions drift in C order.
+    values = np.zeros((2054, 14), dtype=np.float32)
+    values[177:, 6] = 1
+    values[:, 13] = 1
+    p = 1877 / len(values)
+    for order in ("C", "F"):
+        x = values.copy(order=order)
+        arrays = {0: {"observation.state": x, "action": x}}
+        stats = statistics(arrays, [0], 30, "bi_piper")["stats"]
+        for key in ("observation.state", "action"):
+            assert stats[key]["mean"][6] == pytest.approx(p, abs=1e-12)
+            assert stats[key]["std"][6] == pytest.approx(np.sqrt(p * (1 - p)), abs=1e-12)
+            assert stats[key]["std"][13] == 0
 
 
 def test_conversion(tmp_path):
