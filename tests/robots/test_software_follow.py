@@ -220,7 +220,8 @@ def test_dual_follow(tmp_path, monkeypatch):
     assert not lease.renew(TOKEN)
 
 
-def test_control_api(tmp_path, monkeypatch):
+@pytest.mark.parametrize("op", ["home_preset", "home_joint_zero"])
+def test_control_api(tmp_path, op):
     from fastapi.testclient import TestClient
     from scripts.mem_collect import HOME_POSE, Recorder, create_app
 
@@ -245,10 +246,17 @@ def test_control_api(tmp_path, monkeypatch):
         assert post("follow", True) == 409
         assert post("align", True) == 409
         assert post("home_zero", True) == 409
-        assert post("home_preset", True, home=ZERO) == 409
-        assert post("home_preset", False) == 409
-        assert post("home_preset", True, "") == 409
-        assert post("home_preset", True) == 202
+        targets = client.get("/status").json()["home_targets"]
+        joint_zero = [0] * 6 + [HOME_POSE[6]]
+        assert targets == {"home_preset": list(HOME_POSE), "home_joint_zero": joint_zero}
+        assert post("home_zero", True, home=joint_zero) == 409
+        assert post("home_preset", True, home=joint_zero) == 409
+        assert post("home_joint_zero", True, home=HOME_POSE) == 409
+        assert post(op, True, home=ZERO) == 409
+        assert post(op, False, home=targets[op]) == 409
+        assert post(op, True, "", targets[op]) == 409
+        assert rec.commands.empty()
+        assert post(op, True, home=targets[op]) == 202
         assert post("pulse", key="b" * 32) == 409
         assert post("pulse") == 202
         assert token not in client.get("/status").text
@@ -522,26 +530,29 @@ def test_hold_message_reports_side_axis_and_units():
         sf.Follow.check_hold(SimpleNamespace(actual=current, hold=hold))
 
 
-def test_station_home_moves_from_two_different_starts():
-    from scripts.mem_collect import HOME_POSE
+@pytest.mark.parametrize("op", ["home_preset", "home_joint_zero"])
+def test_station_home_moves_from_two_different_starts(op):
+    from scripts.mem_collect import HOME_POSE, HOME_TARGETS
+
+    destination = HOME_TARGETS[op]
 
     assert HOME_POSE == (4899, 21696, -32190, 9158, 37400, -11786, 69370)
     current = {"left": ZERO, "right": (6000, 25000, -40000, 4000, 39000, -8000, 69000)}
-    ramp = sf.HomeReturn(current, HOME_POSE, 0)
+    ramp = sf.HomeReturn(current, destination, 0)
     for k in range(1, 440):
         now = k / 30
         goal = ramp.advance(now, current, now)
         if goal is None:
             break
         for side in sf.SIDES:
-            for i, (old, new, target) in enumerate(zip(current[side], goal[side], HOME_POSE, strict=True)):
+            for i, (old, new, target) in enumerate(zip(current[side], goal[side], destination, strict=True)):
                 assert min(old, target) <= new <= max(old, target)
                 assert abs(old - new) <= (335 if i == 6 else 501)
         current = goal
         if ramp.elapsed >= ramp.duration and ramp.goal_sent is None:
             ramp.goal_sent = now
     assert goal is None
-    assert current == dict.fromkeys(sf.SIDES, HOME_POSE)
+    assert current == dict.fromkeys(sf.SIDES, destination)
     assert now > ramp.goal_sent + 0.2
 
 

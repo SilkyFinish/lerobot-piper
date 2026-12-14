@@ -457,7 +457,7 @@ class HomeReturn:
                     self.progress.pop(key, None)
                 at_home &= in_band
         if tick >= self.deadline:
-            raise InhibitError("从臂回初始位超时，未收到连续稳定的初始位反馈")
+            raise InhibitError("从臂回位超时，未收到连续稳定的目标位反馈")
         if not at_home:
             self.settled_since = None
         elif self.goal_sent is not None and stamp > self.goal_sent:
@@ -472,7 +472,7 @@ class HomeReturn:
     def fail(side, index, value, reason):
         label = "左" if side == "left" else "右"
         axis, unit = ("夹爪", " mm") if index == 6 else (f"J{index + 1}", "°")
-        raise InhibitError(f"{label}从臂 {axis} 回初始位{reason}，反馈 {value / 1000:.2f}{unit}")
+        raise InhibitError(f"{label}从臂 {axis} 回位{reason}，反馈 {value / 1000:.2f}{unit}")
 
 
 def leader_buses_quiet(inputs, now, elapsed):
@@ -546,7 +546,7 @@ class Follow:
                         for v, (lo, hi) in zip(self.home_pose, limits, strict=True)
                     )
                 ):
-                    raise InhibitError(f"{side}: 初始位配置无效或超出软件限位")
+                    raise InhibitError(f"{side}: 回位目标无效或超出软件限位")
                 self.plans[side] = AbsoluteTargets(limits)
         except BaseException:
             self.stack.close()
@@ -584,7 +584,7 @@ class Follow:
     def confirm(self, token):
         self.lease.check(token, require_pulse=True)
         if self.phase != "sync":
-            raise InhibitError("尚未完成回初始位和对齐")
+            raise InhibitError("尚未完成回位和对齐")
         self.alignment.confirm()
 
     def guard(self):

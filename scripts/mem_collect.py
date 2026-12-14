@@ -54,6 +54,11 @@ def read_station_home():
 
 
 HOME_POSE = read_station_home()
+# The server chooses the entire goal. Joint zero never means closing the grippers.
+HOME_TARGETS = {
+    "home_preset": HOME_POSE,
+    "home_joint_zero": (0,) * 6 + (HOME_POSE[6],),
+}
 
 
 def make_robot():
@@ -165,6 +170,7 @@ class Recorder:
     def __init__(self, root=ROOT, factory=make_robot):
         self.factory = factory
         self.follow = None
+        self.home_op = None
         self.lease = Lease()
         self.session = Session(root)
         self.commands = queue.Queue(maxsize=1)
@@ -203,9 +209,10 @@ class Recorder:
         s = self.session
         self.view = {
             "mode": self.mode,
-            "home_pose": HOME_POSE,
+            "home_pose": HOME_POSE,  # Older clients only offer the preset.
+            "home_targets": HOME_TARGETS,
             "preview_rows": self.preview_rows() if not self.follow else [],
-            "follow": self.follow.info() if self.follow else None,
+            "follow": {**self.follow.info(), "home_op": self.home_op} if self.follow else None,
             "version": self.version,
             "message": self.message,
             "task": s.task,
@@ -226,6 +233,7 @@ class Recorder:
 
     def stop_follow(self):
         self.lease.revoke()
+        self.home_op = None
         if self.follow:
             self.follow.close()
             self.follow = None
@@ -250,7 +258,7 @@ class Recorder:
 
     def handle(self, cmd):
         if cmd.version != self.version:
-            if cmd.op == "home_preset":
+            if cmd.op in HOME_TARGETS:
                 self.lease.revoke()
             return
         self.version += 1
@@ -258,24 +266,26 @@ class Recorder:
         self.message = ""
         if op in ("disconnect", "save", "discard", "stop", "new", "retry"):
             self.stop_follow()
-        if op == "home_preset":
+        if op in HOME_TARGETS:
+            goal = HOME_TARGETS[op]
             try:
                 if (
                     self.mode != "ready"
                     or not self.jpg
                     or not cmd.confirmed
                     or self.follow is not None
-                    or cmd.home_pose != HOME_POSE
+                    or cmd.home_pose != goal
                 ):
-                    raise InhibitError("返回初始位需要在预览页面确认")
-                self.follow = Follow(self.robot, self.lease, cmd.token, HOME_POSE)
+                    raise InhibitError("请在预览页面重新确认回位目标")
+                self.follow = Follow(self.robot, self.lease, cmd.token, goal)
+                self.home_op = op
             except Exception as exc:
                 self.stop_follow()
-                self.message = f"返回初始位未启动。{exc}"
+                self.message = f"回位未启动。{exc}"
         elif op == "follow":
             try:
                 if self.mode != "ready" or not cmd.confirmed or self.follow is None:
-                    raise InhibitError("请先完成返回初始位")
+                    raise InhibitError("请先完成回位")
                 self.follow.confirm(cmd.token)
             except Exception as exc:
                 self.stop_follow()
@@ -315,7 +325,7 @@ class Recorder:
             if self.used_follow:
                 self.mode = "ready"
                 self.elapsed = 0
-                self.message = "本段已放弃。请重新返回初始位并确认跟随后再开始录制。"
+                self.message = "本段已放弃。请重新回位并确认跟随后再开始录制。"
                 self.publish()
                 return
             s.start(self.robot, s.task)
@@ -497,7 +507,7 @@ def create_app(recorder):
             raise HTTPException(403, "需要同源请求")
         if cmd.op in ("align", "home_zero"):
             # Earlier confirmations did not describe the new shared destination.
-            raise HTTPException(409, "旧版对齐操作已停用，请刷新页面并确认返回初始位")
+            raise HTTPException(409, "旧版对齐操作已停用，请刷新页面并重新选择回位目标")
         if cmd.op == "halt":
             recorder.lease.revoke()
             return {"accepted": True}
@@ -515,9 +525,9 @@ def create_app(recorder):
                 recorder.lease.check(cmd.token, require_pulse=True)
             except InhibitError as exc:
                 raise HTTPException(409, str(exc)) from None
-        if cmd.op == "home_preset":
-            if cmd.home_pose != HOME_POSE:
-                raise HTTPException(409, "初始位已变化，请刷新并重新确认")
+        if cmd.op in HOME_TARGETS:
+            if cmd.home_pose != HOME_TARGETS[cmd.op]:
+                raise HTTPException(409, "回位目标已变化，请刷新并重新确认")
             if (
                 recorder.view["mode"] != "ready"
                 or not recorder.view["jpg"]
@@ -532,7 +542,7 @@ def create_app(recorder):
         try:
             recorder.commands.put_nowait(cmd)
         except queue.Full:
-            if cmd.op == "home_preset":
+            if cmd.op in HOME_TARGETS:
                 recorder.lease.revoke()
             raise HTTPException(409, "请等待前一项操作完成") from None
         return {"accepted": True}

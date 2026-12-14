@@ -109,9 +109,9 @@ code{font:13px/1.6 Consolas,monospace;color:#bacece;overflow-wrap:anywhere}
  <div class="stack">
   <section id="drive" class="panel box">
    <div class="between"><h2>双臂软件跟随</h2><strong id="phase">未开启</strong></div>
-   <small id="sides">连接后可确认回初始位</small>
-   <div class="row"><button id="home_preset" disabled>① 返回初始位</button><button id="follow" disabled>② 开启跟随</button></div>
-   <div class="row"><button id="halt" disabled>停止回初始位或跟随 · Esc</button></div>
+   <small id="sides">连接后可选择回位目标</small>
+   <div class="row"><button id="home_preset" disabled>返回初始位</button><button id="home_joint_zero" disabled>回全零位</button></div>
+   <div class="row"><button id="follow" disabled>开启跟随</button><button id="halt" disabled>停止 · Esc</button></div>
    <p id="armNote" role="status"></p>
    <p class="hint">绝对关节角与连续夹爪开度。停止后电机可能仍使能，软件停止不能代替急停。</p>
   </section>
@@ -136,7 +136,7 @@ code{font:13px/1.6 Consolas,monospace;color:#bacece;overflow-wrap:anywhere}
   <section class="panel box">
    <h2>采集说明</h2>
    <p class="hint" style="margin-top:8px">默认只读。预览为低帧率，保存原始分辨率的彩色视频和 14 维关节与夹爪数据。</p>
-   <p class="hint" style="margin-top:8px">保持本页在前台。停止或保存会结束跟随。跟随采集重录前请重新回初始位并开启跟随。最长录制 120 秒。停止后可保存或重录。请在关闭服务前保存，已保存的示范不会被重录覆盖。</p>
+   <p class="hint" style="margin-top:8px">保持本页在前台。停止或保存会结束跟随。跟随采集重录前请重新回位并开启跟随。最长录制 120 秒。停止后可保存或重录。请在关闭服务前保存，已保存的示范不会被重录覆盖。</p>
   </section>
  </div>
 </div>
@@ -151,10 +151,17 @@ const request=(op,token="",timeout=500)=>fetch("/control",{method:"POST",keepali
   signal:AbortSignal.timeout(timeout)});
 const armDialog=el("armDialog");
 let requestedVersion=null,requestedOp=null,requestedHome="";
-function homeText(s){
-  if(!s?.home_pose)return "请刷新页面获取初始位。";
-  const q=s.home_pose.map(x=>(x/1000).toFixed(3));
-  return "四台臂使用相同的关节角。J1–J6 依次为 "+q.slice(0,6).join("°、")+"°，四只夹爪会张开到 "+q[6]+" mm。";
+const homeOps=["home_preset","home_joint_zero"];
+function target(op,s){
+  const key=op==="follow"?s.follow?.home_op:op;
+  return s.home_targets?.[key];
+}
+function homeText(op,s){
+  const pose=target(op,s);
+  if(!pose)return "请刷新页面获取回位目标。";
+  const q=pose.map(x=>(x/1000).toFixed(3));
+  const joints=op==="home_joint_zero"?"J1–J6 均回到 0°":"J1–J6 依次为 "+q.slice(0,6).join("°、")+"°";
+  return "四台臂的"+joints+"，四只夹爪的目标开度均为 "+q[6]+" mm。";
 }
 function report(reason){el("armNote").textContent=reason}
 function cancelArm(reason=""){
@@ -179,11 +186,11 @@ window.addEventListener("keydown",e=>{
   }
 });
 window.addEventListener("pagehide",()=>leave("页面已关闭。"));
-window.addEventListener("blur",()=>leave("窗口失去焦点，已取消回初始位或跟随。"));
-document.addEventListener("visibilitychange",()=>{if(document.hidden)leave("页面已隐藏，已取消回初始位或跟随。")});
+window.addEventListener("blur",()=>leave("窗口失去焦点，已取消回位或跟随。"));
+document.addEventListener("visibilitychange",()=>{if(document.hidden)leave("页面已隐藏，已取消回位或跟随。")});
 async function pulse(){
   if(!owner||sending)return;
-  if(!online||document.hidden||performance.now()-seen>600){halt("预览更新中断，已停止回初始位或跟随。");return}
+  if(!online||document.hidden||performance.now()-seen>600){halt("预览更新中断，已停止回位或跟随。");return}
   const key=owner;
   sending=true;
   try{
@@ -214,14 +221,15 @@ function controls(){
   el("new").disabled=locked||!["offline","ready"].includes(m)||!s.task;
   const f=s.follow, on=!!f||!!owner;
   el("drive").toggleAttribute("data-on",on);
-  el("home_preset").disabled=on||locked||m!=="ready"||!s.jpg||!s.home_pose;
-  el("follow").disabled=locked||!owner||m!=="ready"||f?.phase!=="aligned";
+  for(const op of homeOps)el(op).disabled=locked||!canRequest(op,s);
+  el("follow").disabled=locked||!canRequest("follow",s);
   el("halt").disabled=!on;
-  const phases={checking:"检查中",arming:"从臂使能",holding:"核验起点",homing:"从臂回初始位中",standby:"主臂切换中",enabling:"主臂使能",aligning:"主臂回初始位中",aligned:"等待接管",handover:"正在切回示教",active:"已开启"};
+  const goal=f?.home_op==="home_joint_zero"?"全零位":"初始位";
+  const phases={checking:"检查中",arming:"从臂使能",holding:"核验起点",homing:"从臂回"+goal+"中",standby:"主臂切换中",enabling:"主臂使能",aligning:"主臂回"+goal+"中",aligned:"等待接管",handover:"正在切回示教",active:"已开启"};
   el("phase").textContent=!online?"状态未知":f?phases[f.phase]||"处理中":owner?"请求中":"未开启";
-  let hint="先返回初始位，再开启跟随。"+homeText(s);
-  if(f)hint="先从臂、后主臂。请远离全部机械臂和夹爪，等待回初始位完成。";
-  if(f?.phase==="aligned")hint="初始位已核验。请在 "+f.handover_timeout_s+" 秒内确认跟随，继续保持工作区无人。";
+  let hint="先选择回位目标，再开启跟随。全零位仅将关节归零，夹爪使用初始开度。";
+  if(f)hint="正在返回"+goal+"，先从臂、后主臂。请远离全部机械臂和夹爪。";
+  if(f?.phase==="aligned")hint=goal+"已核验。请在 "+f.handover_timeout_s+" 秒内确认跟随，或点停止结束本次回位。";
   if(f?.phase==="handover")hint="正在等待左右主臂结束反馈。保持双手离开主臂，显示“已开启”后再操作。";
   if(f?.phase==="active"){
     const tol=f.tolerance;
@@ -244,10 +252,10 @@ function draw(s){
   seen=performance.now();
   if(!s.follow && pending===null)owner="";
   current=s;
-  if(armDialog.open && (s.version!==requestedVersion||requestedHome!==JSON.stringify(s.home_pose)||!canRequest(requestedOp,s))){
+  if(armDialog.open && (s.version!==requestedVersion||requestedHome!==JSON.stringify(target(requestedOp,s))||!canRequest(requestedOp,s))){
     cancelArm("设备状态已变化，请重新检查。");
   }
-  if(!s.follow && !owner && s.message && /^(跟随未开启|已停止下发|返回初始位未启动)/.test(s.message)){
+  if(!s.follow && !owner && s.message && /^(跟随未开启|已停止下发|回位未启动)/.test(s.message)){
     if(!s.message.includes("Operator stopped")||!el("armNote").textContent)report(s.message);
   }
   document.body.dataset.mode=s.mode;
@@ -292,19 +300,19 @@ function draw(s){
   controls();
 }
 function canRequest(op,s){
-  if(!s.home_pose||s.mode!=="ready"||!s.jpg)return false;
-  if(op==="home_preset")return !s.follow&&!owner;
+  if(s.mode!=="ready"||!s.jpg||!target(op,s))return false;
+  if(homeOps.includes(op))return !s.follow&&!owner;
   return op==="follow"&&!!owner&&s.follow?.phase==="aligned";
 }
 async function issue(op){
   if(!online||pending!==null)return;
   const confirmText={retry:current.used_follow?"放弃本段，回到预览并手动重新开启跟随？":"丢弃未保存的本段并立即开始重录？",discard:"放弃当前未保存的片段？",new:"结束当前数据集并创建新任务？已保存的示范将保留。"};
   if(confirmText[op]&&!confirm(confirmText[op]))return;
-  const enabling=op==="home_preset", motion=enabling||op==="follow";
+  const enabling=homeOps.includes(op), motion=enabling||op==="follow";
   if(motion){
     if(!armDialog.open||requestedOp!==op)return;
     if(document.hidden||!document.hasFocus()||!canRequest(op,current)||
-       requestedVersion!==current.version||requestedHome!==JSON.stringify(current.home_pose)||performance.now()-seen>400){
+       requestedVersion!==current.version||requestedHome!==JSON.stringify(target(op,current))||performance.now()-seen>400){
       cancelArm("预览未更新或窗口未激活，请检查设备状态后再确认。");return;
     }
     cancelArm();
@@ -316,7 +324,7 @@ async function issue(op){
   controls();
   try{
     const r=await fetch("/control",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({op,version,home_pose:enabling?current.home_pose:undefined,confirmed:motion,token:motion?owner:"",task:el("task").value.trim()}),signal:AbortSignal.timeout(5000)});
+      body:JSON.stringify({op,version,home_pose:enabling?target(op,current):undefined,confirmed:motion,token:motion?owner:"",task:el("task").value.trim()}),signal:AbortSignal.timeout(5000)});
     if(!r.ok)throw Error("操作未执行，请核对页面状态。");
   }catch(e){
     if(motion&&owner)halt("开启请求失败，请检查设备和连接。");
@@ -332,17 +340,18 @@ function ask(op){
   if(el(op).disabled||!canRequest(op,current))return;
   report("");
   requestedVersion=current.version;
-  requestedHome=JSON.stringify(current.home_pose);
+  requestedHome=JSON.stringify(target(op,current));
   requestedOp=op;
-  el("armTitle").textContent=op==="home_preset"?"返回初始位 · 四台臂将移动":"确认切换到手动示教";
-  el("armDetail").textContent=op==="home_preset"?
-    "先两台从臂，再两台主臂。"+homeText(current)+"请松开主臂，确认夹爪空载，左右两侧完整路径均已清空，实体急停可用。到位后需单独开启跟随。":
+  const homing=homeOps.includes(op);
+  el("armTitle").textContent=homing?el(op).textContent+" · 四台臂将移动":"确认切换到手动示教";
+  el("armDetail").textContent=homing?
+    "先两台从臂，再两台主臂。"+homeText(op,current)+(op==="home_joint_zero"?"此操作不会改写编码器零点。":"")+
+    "请松开主臂，确认夹爪空载，左右两侧完整路径均已清空，实体急停可用。到位后需单独开启跟随。":
     "切回示教时会等待两侧反馈停止，最长 3 秒。待显示“已开启”再接触主臂。首帧偏差过大或后续目标异常时，仅对应轴暂停跟随，其他轴可能继续运动。";
-  el("armConfirm").textContent=op==="home_preset"?"确认回初始位":"确认跟随";
+  el("armConfirm").textContent=homing?"确认"+el(op).textContent:"确认跟随";
   armDialog.showModal();
 }
-el("home_preset").onclick=()=>ask("home_preset");
-el("follow").onclick=()=>ask("follow");
+for(const op of [...homeOps,"follow"])el(op).onclick=()=>ask(op);
 el("armCancel").onclick=()=>cancelArm();
 el("armConfirm").onclick=()=>issue(requestedOp);
 el("task").oninput=controls;
@@ -358,7 +367,7 @@ async function poll(){
     online=true;
     draw(data);
   }catch{
-    online=false;leave("连接中断，已取消回初始位或跟随。");
+    online=false;leave("连接中断，已取消回位或跟随。");
     el("net").textContent="连接中断，正在重试";
     el("mode").textContent="服务离线";
     el("picture").hidden=true;

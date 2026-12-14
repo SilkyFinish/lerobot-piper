@@ -4,8 +4,9 @@ from pathlib import Path
 import av
 import numpy as np
 import pyarrow.parquet as pq
+import pytest
 from fastapi.testclient import TestClient
-from scripts.mem_collect import LeRobotDataset, Recorder, create_app, make_robot
+from scripts.mem_collect import HOME_POSE, LeRobotDataset, Recorder, create_app, make_robot
 
 
 class FakeRobot:
@@ -105,14 +106,18 @@ def test_collect(tmp_path):
     assert (tmp_path / "preview.html").stat().st_size > 1000
 
 
-def test_record_with_follow(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "home_op, goal",
+    [("home_preset", HOME_POSE), ("home_joint_zero", (0, 0, 0, 0, 0, 0, 69370))],
+)
+def test_record_with_follow(tmp_path, monkeypatch, home_op, goal):
     import struct
     from unittest.mock import MagicMock
 
     from lerobot.robots.piper import evo_alignment as evo, software_follow as sf
 
-    # This fixture represents stationary followers. Nonzero homing is covered separately.
-    monkeypatch.setattr("scripts.mem_collect.HOME_POSE", (0,) * 7)
+    # Stationary followers already at the requested goal. The leaders still have to align.
+    packets = struct.pack(">7i", *goal) + bytes([0, 0, 64, 0])
 
     class SimulatedBus:
         def __init__(self, port, ids):
@@ -125,10 +130,11 @@ def test_record_with_follow(tmp_path, monkeypatch):
             if self.port.endswith("leader"):
                 val = 300 if len(self.frames) == 0 else -self.value
                 self.value = val
-                self.frames[0x155] = (now, struct.pack(">ii", val, 0))
+                self.frames[0x155] = (now, struct.pack(">ii", goal[0] + val, goal[1]))
             else:
-                self.frames = {mid: (now, bytes(8)) for mid in sf.POSE}
-                self.frames[sf.POSE[-1]] = (now, bytes([0] * 6 + [64, 0]))
+                self.frames = {
+                    mid: (now, packets[i * 8 : i * 8 + 8]) for i, mid in enumerate(sf.POSE)
+                }
                 self.frames[sf.STATUS] = (now, bytes([1, 0, 1, 0, 0, 0, 0, 0]))
                 for mid in sf.DRIVES:
                     self.frames[mid] = (now, bytes([0] * 5 + [64, 0, 0]))
@@ -173,7 +179,7 @@ def test_record_with_follow(tmp_path, monkeypatch):
                 "task": "cube",
                 "token": "a" * 32,
                 "confirmed": True,
-                "home_pose": [0] * 7,
+                "home_pose": goal,
             }
             return web.post("/control", json=data, headers={"Origin": base}).status_code
 
@@ -188,12 +194,17 @@ def test_record_with_follow(tmp_path, monkeypatch):
         assert send("connect") == 202
         wait(lambda: rec.mode == "ready" and bool(rec.jpg))
         assert send("follow") == 409
-        assert send("home_preset") == 202
+        assert rec.view["home_targets"][home_op] == goal
+        assert send(home_op) == 202
         wait(lambda: (rec.view["follow"] or {}).get("phase") == "aligned", True)
+        assert rec.view["follow"]["home_op"] == home_op
         for arm in leaders.values():
             assert arm.JointCtrl.call_count > 50
-            arm.JointCtrl.assert_called_with(0, 0, 0, 0, 0, 0)
+            arm.JointCtrl.assert_called_with(*goal[:6])
+            arm.GripperCtrl.assert_called_with(goal[6], 500, 1, 0)
         for arm in bot.arms.values():
+            arm.piper.JointCtrl.assert_called_with(*goal[:6])
+            arm.piper.GripperCtrl.assert_called_with(goal[6], 500, 1, 0)
             arm.piper.JointCtrl.reset_mock()
         assert send("follow") == 202
         wait(lambda: bot.arms["left"].piper.JointCtrl.called, True)

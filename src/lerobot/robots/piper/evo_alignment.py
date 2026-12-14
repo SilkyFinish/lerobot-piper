@@ -318,7 +318,7 @@ class LeaderAlignment(threading.Thread):
         stage = {
             "standby": "切换后",
             "enabling": "使能前",
-            "aligning": "初始位核验",
+            "aligning": "回位核验",
             "aligned": "接管前",
             "handover": "接管时",
         }.get(self.stage, self.stage)
