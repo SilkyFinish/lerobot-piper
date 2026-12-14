@@ -29,7 +29,9 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from .evo_alignment import (
+    HANDOVER_TIMEOUT_S,
     LEADER_INPUT_MARGIN_RAW,
+    POSE_TOLERANCE,
     POSE_TOLERANCE_RAW,
     SIDES,
     LeaderAlignment,
@@ -51,6 +53,12 @@ LEASE = 0.70
 MAX_GAP = 0.18
 # Teaching input plausibility bound only. The output range comes from station_limits.
 MAX_LEADER_GRIPPER_TARGET_RAW = 100_000
+MAX_JOINT_INPUT_STEP_MDEG = 30_000
+SPARSE_JOINT_RANGE_MDEG = 12_000
+MAX_GRIPPER_INPUT_STEP_UM = 35_000
+GRIPPER_STEP_UM = 12_000  # per fresh control cycle, never per CAN frame
+MAX_TRANSIENT_LAG_MDEG = 8_000
+TRACKING_GRACE_S = 0.10
 ROLE_QUIET_S = 0.30
 ROLE_TIMEOUT_S = 3.0
 SPEED_RATIO = 20
@@ -155,19 +163,19 @@ class AbsoluteTargets:
     nor a slow drive ever changes the absolute mapping.
     """
 
-    joint_catch_up_deg_s = 50.0
+    joint_catch_up_deg_s = 75.0
+    max_catch_up_step_mdeg = 2_500
     target_timeout_s = 0.5
     max_lead_mdeg = 5000
-    stall_time_s = 0.30
+    stall_time_s = 0.50
 
     def __init__(self, limits):
         self.limits = limits
-        self.last = [None] * 7
         self.targets = [None] * 7
         self.raw = [None] * 7
         self.samples = [None] * 7
-        self.catching_up = [True] * 7
-        self.unverified = set(range(7))
+        self.ramp_from = [None] * 6
+        self.grip_start = None
         self.count = 0
         self.state = "waiting"
         self.pose = None
@@ -176,53 +184,49 @@ class AbsoluteTargets:
 
     def start_following(self, seed, after):
         self.pose = list(seed)
+        self.grip_start = seed[6]
         self.after = after
         self.last_action = after
 
+    @property
+    def unverified(self):
+        return {i for i, target in enumerate(self.targets) if target is None}
+
     def _accept(self, axis, value, stamp, actual):
+        """A bad teaching sample invalidates this axis, including any unfinished ramp."""
         low, high = self.limits[axis]
+        prior = self.targets[axis]
+        fresh = prior is not None and stamp - self.samples[axis] <= self.target_timeout_s
         self.raw[axis] = value
-        if axis == 6:
-            if not 0 <= value <= MAX_LEADER_GRIPPER_TARGET_RAW:
-                raise InhibitError(f"主臂夹爪目标异常 {value / 1000:.3f} mm，输入范围为 0–100 mm")
-            # Show the raw input, but compare like with like: both handover and
-            # displacement checks must use the actual, bounded output target.
-            value = gripper_command(value, self.limits)
-        elif not low - LEADER_INPUT_MARGIN_RAW <= value <= high + LEADER_INPUT_MARGIN_RAW:
-            raise InhibitError(f"主臂 J{axis + 1} 目标 {value / 1000:.3f}° 超出允许范围")
         self.samples[axis] = stamp
-        if axis in self.unverified:
-            if abs(value - self.pose[axis]) > POSE_TOLERANCE_RAW:
-                return False
-            self.unverified.remove(axis)
-        previous = self.last[axis]
-        if previous is None or stamp - previous > self.target_timeout_s:
-            self.catching_up[axis] = True
-            self.pose[axis] = actual
+        if axis == 6:
+            plausible = 0 <= value <= MAX_LEADER_GRIPPER_TARGET_RAW
+        else:
+            plausible = low - LEADER_INPUT_MARGIN_RAW <= value <= high + LEADER_INPUT_MARGIN_RAW
+        # Compare executable values. Handle overtravel must not look like a jump.
+        goal = min(high, max(low, value))
+        if prior is None:
+            continuous = abs(goal - actual) <= POSE_TOLERANCE_RAW
+        elif axis == 6:
+            reference = prior if fresh else actual
+            continuous = abs(goal - reference) <= MAX_GRIPPER_INPUT_STEP_UM
+        else:
+            # Joint recovery after silence starts a new feedback-based ramp.
+            continuous = not fresh or abs(goal - prior) <= MAX_JOINT_INPUT_STEP_MDEG
+        if not plausible or not continuous:
+            self.targets[axis] = None
+            return False
+        if not fresh:
             if axis < 6:
-                self.progress[axis] = None
-                self.pending_refs[axis].clear()
-            if axis == 6 and abs(value - actual) > 12000:
-                raise InhibitError("夹爪恢复时开度突变，请重新对齐")
-        elif abs(value - self.targets[axis]) > 12000:
-            raise InhibitError(f"Axis {axis + 1}: sudden leader displacement")
-        self.targets[axis] = min(high, max(low, value))
-        self.last[axis] = stamp
+                self.ramp_from[axis] = actual
+            else:
+                self.grip_start = actual
+        self.targets[axis] = goal
         return True
 
     def _joint_goal(self, i, actual, elapsed, now):
-        """Preserve the 5 degree envelope for BOTH issued and proposed references."""
         previous = self.pose[i]
         target = self.targets[i]
-        lag = previous - actual
-        detail = (
-            f"J{i + 1} 主目标 {target / 1000:.2f}°，上次指令 {previous / 1000:.2f}°，"
-            f"从臂反馈 {actual / 1000:.2f}°"
-        )
-        # The follower is already outside the envelope on a committed setpoint.
-        if abs(lag) > self.max_lead_mdeg:
-            raise InhibitError(f"{detail}，已发指令跟踪误差 {lag / 1000:+.2f}° 超过 5°")
-
         # A new leader sample is only a request. Re-enter the same Evo-RL
         # catch-up ramp used on takeover instead of committing an excessive step.
         # On reversal the follower may still be travelling toward a prior
@@ -236,36 +240,44 @@ class AbsoluteTargets:
         lower = max(positions) - self.max_lead_mdeg
         upper = min(positions) + self.max_lead_mdeg
         goal = target
-        if self.catching_up[i] or not lower <= target <= upper:
-            step = round(self.joint_catch_up_deg_s * 1000 * min(elapsed, 0.05))
-            goal = previous + max(-step, min(step, target - previous))
+        start = self.ramp_from[i]
+        if start is not None or not lower <= target <= upper:
+            if start is None:
+                start = previous
+            step = min(self.max_catch_up_step_mdeg, round(self.joint_catch_up_deg_s * 1000 * elapsed))
+            goal = start + max(-step, min(step, target - start))
             if not lower <= goal <= upper:
-                goal = previous
-            self.catching_up[i] = goal != target
+                goal = start
+            self.ramp_from[i] = goal if goal != target else None
 
-        # Repeatedly waiting on the same setpoint must not mask a stalled drive.
-        # Require measured progress in the commanded direction, not new leader RX.
-        progress = self.progress[i]
-        if abs(lag) < 2000 or lag * (goal - actual) <= 0 or abs(goal - actual) < 2000:
-            self.progress[i] = None
-        else:
-            direction = 1 if lag > 0 else -1
-            if progress is None or progress[0] != direction or (actual - progress[1]) * direction >= 250:
-                self.progress[i] = (direction, actual, now)
-            elif now - progress[2] >= self.stall_time_s:
-                raise InhibitError(f"{detail}，从臂持续 {self.stall_time_s:.2f} 秒未有效跟进")
-
-        if abs(goal - actual) > self.max_lead_mdeg:
-            raise InhibitError(f"{detail}，下一指令超出 5° 限制")
         if goal != previous and goal != actual:
             pending.append((now, goal, 1 if goal > actual else -1))
         return goal
+
+    def _check_tracking(self, i, actual, goal, now):
+        # A missing or rejected target cannot cancel a setpoint already sent.
+        previous = self.pose[i]
+        lag = previous - actual
+        detail = f"J{i + 1} 上次指令 {previous / 1000:.2f}°，从臂反馈 {actual / 1000:.2f}°"
+        if abs(lag) > self.max_lead_mdeg:
+            raise InhibitError(f"{detail}，已发指令跟踪误差 {lag / 1000:+.2f}° 超过 5°")
+
+        if abs(lag) < 2000 or lag * (goal - actual) <= 0 or abs(goal - actual) < 2000:
+            self.progress[i] = None
+            return
+        progress = self.progress[i]
+        direction = 1 if lag > 0 else -1
+        if progress is None or progress[0] != direction or (actual - progress[1]) * direction >= 250:
+            self.progress[i] = (direction, actual, now)
+        elif now - progress[2] >= self.stall_time_s:
+            raise InhibitError(f"{detail}，从臂持续 {self.stall_time_s:.2f} 秒未有效跟进")
 
     def plan(self, frames, actual, now, packets=None):
         elapsed = now - self.last_action
         if not 0 <= elapsed <= MAX_GAP:
             raise InhibitError("Control clock discontinuity")
         self.last_action = now
+        prior_samples = self.samples.copy()
         accepted = False
         # Validate the first frame in the batch, even if it is superseded
         # before the camera tick. Do not lose a valid handover on fast inputs.
@@ -282,32 +294,48 @@ class AbsoluteTargets:
                 if self.samples[i] is None or stamp > self.samples[i]:
                     accepted |= self._accept(i, goal, stamp, actual[i])
         self.count += int(accepted)
-        moved = set()
-        self.state = "waiting"
-        for i, received in enumerate(self.last):
-            if received is None or now - received > self.target_timeout_s:
-                self.catching_up[i] = True
-                # JointCtrl always includes six joints. Hold a silent axis at feedback.
-                if i < 6 and received is not None:
-                    self.pose[i] = actual[i]
-                    self.progress[i] = None
-                continue
-            self.state = "tracking"
-            goal = self.targets[i]
-            previous = self.pose[i]
-            if i < 6:
-                goal = self._joint_goal(i, actual[i], elapsed, now)
-            # Send a fresh gripper opening directly. Object contact can prevent
-            # full closure, so joint tracking-error checks do not apply to it.
-            if goal != previous:
-                self.pose[i] = goal
-                moved.add(i)
-        if not moved:
-            return None
-        joints = None
-        if moved - {6}:
-            joints = tuple(actual[i] if i in self.unverified else self.pose[i] for i in range(6))
-        return joints, self.pose[6] if 6 in moved else None
+        active = [
+            target is not None
+            and now - stamp <= self.target_timeout_s
+            # A lone large sample cannot drive a long ramp. Small, sparse joint
+            # targets may still finish. Every gripper increment needs new input.
+            and (
+                stamp != prior_samples[i] or (i < 6 and abs(target - self.pose[i]) <= SPARSE_JOINT_RANGE_MDEG)
+            )
+            for i, (target, stamp) in enumerate(zip(self.targets, self.samples, strict=True))
+        ]
+        self.state = "tracking" if any(active) else "waiting"
+
+        # JointCtrl always contains six axes. Only fill in silent axes when a
+        # live joint moves. Otherwise the previous command is still in effect.
+        goals = []
+        send_joints = False
+        for i, (low, high) in enumerate(self.limits[:6]):
+            goal = self._joint_goal(i, actual[i], elapsed, now) if active[i] else actual[i]
+            goals.append(min(high, max(low, goal)))
+            send_joints |= active[i] and goals[i] != self.pose[i]
+        for i, goal in enumerate(goals):
+            self._check_tracking(i, actual[i], goal if send_joints else self.pose[i], now)
+        if send_joints:
+            # A silent joint may have been held at feedback by this group write.
+            # Restart from what we just sent, never from a superseded ramp point.
+            for i, goal in enumerate(goals):
+                if not active[i]:
+                    self.ramp_from[i] = goal
+            self.pose[:6] = goals
+
+        gripper = None
+        if active[6]:
+            # Use feedback on takeover or after a gap. Limit the final command,
+            # even if the recorder drained multiple packets in this cycle.
+            delta = self.targets[6] - self.grip_start
+            width = self.grip_start + max(-GRIPPER_STEP_UM, min(GRIPPER_STEP_UM, delta))
+            self.grip_start = width
+            if width != self.pose[6]:
+                gripper = self.pose[6] = width
+        if send_joints or gripper is not None:
+            return tuple(goals) if send_joints else None, gripper
+        return None
 
     def display(self, now):
         return [
@@ -427,10 +455,7 @@ class HomeReturn:
                         self.fail(side, i, x, "停滞")
                 else:
                     self.progress.pop(key, None)
-                if not in_band:
-                    at_home = False
-                    if tick >= self.deadline:
-                        self.fail(side, i, x, "未到初始位")
+                at_home &= in_band
         if tick >= self.deadline:
             raise InhibitError("从臂回初始位超时，未收到连续稳定的初始位反馈")
         if not at_home:
@@ -493,6 +518,7 @@ class Follow:
         self.validated_at = 0.0
         self.handover_started = None
         self.ready_at = None
+        self.lag_since = None
         self.arm = {}
         self.inputs = {}
         self.outputs = {}
@@ -541,13 +567,15 @@ class Follow:
             p = self.plans[s]
             if phase == "active":
                 leader = p.display(now)
-                blocked.append([i for i in sorted(p.unverified) if leader[i] is not None])
+                blocked.append([i for i in sorted(p.unverified) if p.samples[i] is not None])
             else:
                 leader = fresh_values(self.inputs[s].frames, POSE, now, 0.12)
                 blocked.append([])
             rows.append(telemetry(leader, self.actual.get(s, [None] * 7)))
         return {
             "phase": phase,
+            "tolerance": POSE_TOLERANCE,
+            "handover_timeout_s": HANDOVER_TIMEOUT_S,
             "sides": [[self.plans[s].state, self.plans[s].count] for s in SIDES],
             "blocked": blocked,
             "rows": rows,
@@ -555,7 +583,7 @@ class Follow:
 
     def confirm(self, token):
         self.lease.check(token, require_pulse=True)
-        if self.phase != "sync" or self.alignment.stage != "aligned":
+        if self.phase != "sync":
             raise InhibitError("尚未完成回初始位和对齐")
         self.alignment.confirm()
 
@@ -649,6 +677,35 @@ class Follow:
         self.alignment.start()
         self.phase = "sync"
 
+    def tracking_ready(self, tick, now):
+        """Tolerate brief feedback lag without authorizing larger commands."""
+        worst, side, index = max(
+            (abs(self.plans[s].pose[i] - self.actual[s][i]), s, i) for s in SIDES for i in range(6)
+        )
+        if worst <= AbsoluteTargets.max_lead_mdeg:
+            if self.lag_since is not None:
+                # Ignore input that arrived before the first healthy feedback.
+                for plan in self.plans.values():
+                    plan.after = now
+            self.lag_since = None
+            return True
+        if self.lag_since is None:
+            self.lag_since = tick
+        if worst > MAX_TRANSIENT_LAG_MDEG or tick - self.lag_since >= TRACKING_GRACE_S:
+            label = "左" if side == "left" else "右"
+            raise InhibitError(
+                f"{label}从臂 J{index + 1} 跟踪误差 {worst / 1000:.2f}°，"
+                f"超出指令跟随范围已持续 {tick - self.lag_since:.3f} 秒"
+            )
+        # Neither arm may advance. Drop queued input and require fresh local
+        # re-engagement, while retaining the last issued pose and stall timers.
+        for plan in self.plans.values():
+            plan.after = plan.last_action = now
+            plan.targets = [None] * 7
+            plan.samples = [None] * 7
+            plan.state = "lagging"
+        return False
+
     def step(self):
         self.lease.check(self.token)
         tick = time.monotonic()
@@ -721,11 +778,14 @@ class Follow:
             self.ready_at = now
             self.phase = "active"
             return
+        for side in SIDES:
+            if self.inputs[side].frames.get(STATUS, (0,))[0] > self.ready_at:
+                raise InhibitError(f"{side}: 主臂角色异常")
+        if not self.tracking_ready(tick, now):
+            return
         commands = {}
         for side in SIDES:
             frames = self.inputs[side].frames
-            if frames.get(STATUS, (0,))[0] > self.ready_at:
-                raise InhibitError(f"{side}: 主臂角色异常")
             try:
                 commands[side] = self.plans[side].plan(
                     frames, self.actual[side], now, self.inputs[side].packets

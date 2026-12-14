@@ -146,9 +146,9 @@ const el = id => document.getElementById(id);
 const modes={offline:"未连接",connecting:"正在连接",ready:"实时预览",recording:"录制中",review:"待保存",saving:"正在写入",error:"采集异常"};
 let current, pending=null, online=false;
 let owner="",seen=0,sending=false;
-const request=(op,token="")=>fetch("/control",{method:"POST",keepalive:op==="halt",
+const request=(op,token="",timeout=500)=>fetch("/control",{method:"POST",keepalive:op==="halt",
   headers:{"Content-Type":"application/json"},body:JSON.stringify({op,token,version:0}),
-  signal:AbortSignal.timeout(500)});
+  signal:AbortSignal.timeout(timeout)});
 const armDialog=el("armDialog");
 let requestedVersion=null,requestedOp=null,requestedHome="";
 function homeText(s){
@@ -187,7 +187,16 @@ async function pulse(){
   const key=owner;
   sending=true;
   try{
-    if(!(await request("pulse",key)).ok)throw Error();
+    let reply;
+    try{
+      reply=await request("pulse",key);
+    }catch{
+      // One transport retry inside the existing lease. A server refusal is final.
+      if(key!==owner)return;
+      if(!online||document.hidden||!document.hasFocus()||performance.now()-seen>600)throw Error();
+      reply=await request("pulse",key,240);
+    }
+    if(!reply.ok)throw Error();
   }catch{if(key===owner)halt("控制心跳未获确认，请检查服务状态。")}
   finally{sending=false}
 }
@@ -212,12 +221,13 @@ function controls(){
   el("phase").textContent=!online?"状态未知":f?phases[f.phase]||"处理中":owner?"请求中":"未开启";
   let hint="先返回初始位，再开启跟随。"+homeText(s);
   if(f)hint="先从臂、后主臂。请远离全部机械臂和夹爪，等待回初始位完成。";
-  if(f?.phase==="aligned")hint="初始位已核验。请在 45 秒内确认跟随，继续保持工作区无人。";
+  if(f?.phase==="aligned")hint="初始位已核验。请在 "+f.handover_timeout_s+" 秒内确认跟随，继续保持工作区无人。";
   if(f?.phase==="handover")hint="正在等待左右主臂结束反馈。保持双手离开主臂，显示“已开启”后再操作。";
   if(f?.phase==="active"){
-    hint=f.sides.map(([state,n],i)=>{
+    const tol=f.tolerance;
+    hint=f.sides.some(([state])=>state==="lagging")?"反馈暂时滞后，双臂暂停下发。":f.sides.map(([state,n],i)=>{
       const axes=f.blocked[i].map(a=>a===6?"夹爪":"J"+(a+1));
-      return (i?"右":"左")+" · "+(state==="tracking"?"跟随中":"等新目标")+" ("+n+")"+(axes.length?"  首帧偏差过大，保持 "+axes.join("、"):"");
+      return (i?"右":"左")+" · "+(state==="tracking"?"跟随中":"等新目标")+" ("+n+")"+(axes.length?"  暂停跟随 "+axes.join("、")+"，限幅后新目标与从臂相差 ≤"+tol+"° 或 "+tol+" mm 后恢复":"");
     }).join("\n");
   }
   el("sides").textContent=hint;
@@ -234,7 +244,7 @@ function draw(s){
   seen=performance.now();
   if(!s.follow && pending===null)owner="";
   current=s;
-  if(armDialog.open && (s.version!==requestedVersion||requestedHome!==JSON.stringify(s.home_pose)||s.mode!=="ready"||!s.jpg||!canRequest(requestedOp,s))){
+  if(armDialog.open && (s.version!==requestedVersion||requestedHome!==JSON.stringify(s.home_pose)||!canRequest(requestedOp,s))){
     cancelArm("设备状态已变化，请重新检查。");
   }
   if(!s.follow && !owner && s.message && /^(跟随未开启|已停止下发|返回初始位未启动)/.test(s.message)){
@@ -266,7 +276,7 @@ function draw(s){
     for(const [j,v] of [label,...values].entries()){
       const n=document.createElement("span");
       n.textContent=v==null?"—":typeof v==="number"?v.toFixed(1):v;
-      n.className=style+(j&&style==="diff"&&Math.abs(v)>2?" large":"");
+      n.className=style+(j&&style==="diff"&&Math.abs(v)>(s.follow?.tolerance??4)?" large":"");
       cells.push(n);
     }
   }
@@ -294,7 +304,7 @@ async function issue(op){
   if(motion){
     if(!armDialog.open||requestedOp!==op)return;
     if(document.hidden||!document.hasFocus()||!canRequest(op,current)||
-       requestedVersion!==current.version||requestedHome!==JSON.stringify(current.home_pose)||!current.jpg||performance.now()-seen>400){
+       requestedVersion!==current.version||requestedHome!==JSON.stringify(current.home_pose)||performance.now()-seen>400){
       cancelArm("预览未更新或窗口未激活，请检查设备状态后再确认。");return;
     }
     cancelArm();
@@ -327,7 +337,7 @@ function ask(op){
   el("armTitle").textContent=op==="home_preset"?"返回初始位 · 四台臂将移动":"确认切换到手动示教";
   el("armDetail").textContent=op==="home_preset"?
     "先两台从臂，再两台主臂。"+homeText(current)+"请松开主臂，确认夹爪空载，左右两侧完整路径均已清空，实体急停可用。到位后需单独开启跟随。":
-    "切回示教时会等待两侧反馈停止，最长 3 秒。待显示“已开启”再接触主臂。首次目标偏差超过 2° 或 2 mm 的轴会保持原位。";
+    "切回示教时会等待两侧反馈停止，最长 3 秒。待显示“已开启”再接触主臂。首帧偏差过大或后续目标异常时，仅对应轴暂停跟随，其他轴可能继续运动。";
   el("armConfirm").textContent=op==="home_preset"?"确认回初始位":"确认跟随";
   armDialog.showModal();
 }

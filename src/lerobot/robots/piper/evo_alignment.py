@@ -26,7 +26,6 @@ import struct
 import threading
 import time
 from contextlib import ExitStack
-from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
 _MODE_STABLE_S = 0.4
@@ -35,7 +34,9 @@ PIPER_ROLE_FOLLOWER = 0xFC
 PIPER_ROLE_LEADER = 0xFA
 FEEDBACK = (0x2A5, 0x2A6, 0x2A7, 0x2A8)
 SIDES = ("left", "right")
-POSE_TOLERANCE = 2.0  # degrees, or mm for grippers
+POSE_TOLERANCE = 4.0  # degrees, or mm for grippers
+HANDOVER_TIMEOUT_S = 120
+_RECOVERY_SPAN_RAW = 2_000  # Keep feedback stability independent of positioning accuracy.
 POSE_TOLERANCE_RAW = round(POSE_TOLERANCE * 1000)
 _MEASURED_MARGIN_RAW = 3000
 LEADER_INPUT_MARGIN_RAW = 5000  # For incoming teaching data only, never for output.
@@ -201,23 +202,8 @@ def activate_leader_joint_control(arm, request_mode, timeout, guard):
     )
 
 
-class PiperTeachingModeError(RuntimeError):
-    """The operator took a follower into manual teaching during policy execution."""
-
-    def __init__(self, port):
-        super().__init__(f"{port}: teaching mode (0x2A1 ctrl_mode=0x02)")
-        self.detected_at = time.monotonic()
-
-
-class _PolicyState(NamedTuple):
-    mode: int
-    move_mode: int
-    enabled: bool
-    teach_status: int
-    arm_status: int
-
-
-def _cached_policy_state(arm):
+def check_cached_follower_status(arm):
+    """During alignment both leaders must be healthy, enabled joint controllers."""
     packet = arm.GetArmStatus()
     status = packet.arm_status
     mode, move_mode = int(status.ctrl_mode), int(status.mode_feed)
@@ -226,90 +212,24 @@ def _cached_policy_state(arm):
     if any(not 0 <= now - msg.time_stamp < 0.3 for msg in (packet, drives)):
         raise RuntimeError(f"{arm.GetCanName()}: missing fresh mode or drive feedback")
     arm_status = int(status.arm_status)
-    if status.err_code or (arm_status and not (mode == 2 and arm_status in (0x0B, 0x0C, 0x0D))):
+    if (mode, move_mode) != (1, 1) or status.err_code or arm_status:
         raise RuntimeError(
             f"{arm.GetCanName()}: 0x2A1 ctrl_mode={mode:#04x}, "
             f"arm_status={arm_status:#04x}, mode_feed={move_mode:#04x}, "
-            f"err_code={status.err_code:#06x}; stopping policy commands"
+            f"err_code={status.err_code:#06x}"
         )
-    enabled = True
     for joint in range(1, 7):
         code = getattr(drives, f"motor_{joint}").foc_status_code
-        if code & 0xBF:
-            raise RuntimeError(
-                f"{arm.GetCanName()}: J{joint} {0x260 + joint:#05x}={code:#04x}; stopping policy commands"
-            )
-        enabled = enabled and bool(code & 0x40)
-    return _PolicyState(mode, move_mode, enabled, int(status.teach_status), arm_status)
-
-
-def check_cached_follower_status(arm):
-    """Check both the control mode and drives before issuing policy targets."""
-    state = _cached_policy_state(arm)
-    if state.mode == 2:
-        raise PiperTeachingModeError(arm.GetCanName())
-    if (state.mode, state.move_mode) != (1, 1) or not state.enabled:
-        raise RuntimeError(
-            f"{arm.GetCanName()}: ctrl_mode={state.mode:#04x}, mode_feed={state.move_mode:#04x}, "
-            f"drives_enabled={state.enabled}; stopping policy commands"
-        )
+        if code != 0x40:
+            raise RuntimeError(f"{arm.GetCanName()}: J{joint} drive disabled or faulty ({code:#04x})")
 
 
 def pose_matches(measured, target):
     return (
         bool(target)
         and measured.keys() == target.keys()
-        and all(abs(measured[k] - v) <= POSE_TOLERANCE for k, v in target.items())
+        and all(round(abs(measured[k] - v) * 1000) <= POSE_TOLERANCE_RAW for k, v in target.items())
     )
-
-
-def drive_leaders_to_pose(teleop, goal, follower_pose, fps, cancelled):
-    """Actuate both leaders, then verify two independent complete position samples."""
-    complete = False
-    try:
-        start = teleop.prepare_alignment(goal)
-        if cancelled():
-            return False
-        if not pose_matches(follower_pose(), goal):
-            raise RuntimeError("从臂偏离保持位置，已中止主臂自动对齐。")
-        start.update(teleop.activate_alignment(cancelled))
-        if cancelled():
-            return False
-        # Start the ramp clock only after both activation handshakes.
-        teleop.stage = "aligning"
-        began = time.monotonic()
-        # Keep Evo's three-second interpolation, lengthening long transfers.
-        duration = max(3.0, max(abs(v - start[k]) / (20 if k[1] == 6 else 30) for k, v in goal.items()))
-        deadline = began + duration + 5.0
-        next_hold_check = began
-        settled = 0
-        measured = {}
-        while time.monotonic() < deadline:
-            if cancelled():
-                return False
-            tick = time.monotonic()
-            if tick >= next_hold_check:
-                if not pose_matches(follower_pose(), goal):
-                    raise RuntimeError("从臂偏离保持位置，已中止主臂自动对齐。")
-                next_hold_check = tick + 0.3
-                if cancelled():
-                    return False
-            fraction = min((tick - began) / duration, 1.0)
-            command = {k: start[k] + fraction * (v - start[k]) for k, v in goal.items()}
-            teleop.send_feedback(command)
-            if fraction >= 1.0:
-                measured = teleop.alignment_feedback()
-                settled = settled + 1 if pose_matches(measured, goal) else 0
-                if settled == 2 and not cancelled():
-                    complete = True
-                    return True
-            time.sleep(max(0.0, 1 / fps - (time.monotonic() - tick)))
-        missing = sorted(goal.keys() - measured.keys())
-        errors = {k: round(measured[k] - goal[k], 2) for k in measured.keys() & goal.keys()}
-        raise RuntimeError(f"主臂自动对齐超时，缺少位置反馈 {missing}，各轴偏差（度/mm）{errors}")
-    finally:
-        if not complete:
-            teleop.stop_alignment()
 
 
 def pose_map(poses):
@@ -378,10 +298,6 @@ class LeaderAlignment(threading.Thread):
         self.guard()
         self.approved.set()
 
-    def cancelled(self):
-        self.guard()
-        return False
-
     def follower_pose(self):
         self.guard()
         return pose_map(self.actual())
@@ -431,7 +347,7 @@ class LeaderAlignment(threading.Thread):
             stable.append(values)
             # No axis may span more than the handover tolerance in this window.
             if len(stable) == _RECOVERY_SAMPLES:
-                if all(max(axis) - min(axis) <= POSE_TOLERANCE_RAW for axis in zip(*stable, strict=True)):
+                if all(max(axis) - min(axis) <= _RECOVERY_SPAN_RAW for axis in zip(*stable, strict=True)):
                     logger.info("%s 已连续收到 %d 组稳定且未越界的新反馈", context, len(stable))
                     return values
                 stable.pop(0)
@@ -440,19 +356,12 @@ class LeaderAlignment(threading.Thread):
     def alignment_feedback(self):
         return pose_map({s: self._read(s) for s in SIDES})
 
-    def prepare_alignment(self, goal):
-        for side in SIDES:
-            self.guard()
-            self.touched.add(side)
-            enter_output_standby(self.arms[side], 3.0, self.guard)
-        return self.alignment_feedback()
-
     def request_mode(self, side):
         self.guard()
         self.arms[side].MotionCtrl_2(1, 1, 80, 0)
         self.last_mode[side] = time.monotonic()
 
-    def activate_alignment(self, cancelled):
+    def activate_alignment(self):
         self.stage = "enabling"
         seed = {}
         for s in SIDES:
@@ -493,11 +402,48 @@ class LeaderAlignment(threading.Thread):
         if failed:
             raise RuntimeError(f"主臂角色恢复失败，停止使用并现场检查 {failed}")
 
-    def verify_handover(self):
-        measured = self.alignment_feedback()
+    def verify_handover(self, measured=None):
+        if measured is None:
+            measured = self.alignment_feedback()
         follower = self.follower_pose()
-        if not pose_matches(measured, follower) or not pose_matches(follower, self.goal):
+        # A leader and follower drifting together must not stack two tolerances.
+        if not (
+            pose_matches(measured, follower)
+            and pose_matches(follower, self.goal)
+            and pose_matches(measured, self.goal)
+        ):
             raise RuntimeError("确认时位置已变化，请重新对齐")
+
+    def align(self):
+        for side in SIDES:
+            self.guard()
+            self.touched.add(side)
+            enter_output_standby(self.arms[side], 3.0, self.guard)
+        self.alignment_feedback()  # Validate both measured starting poses before enabling either arm.
+        if not pose_matches(self.follower_pose(), self.goal):
+            raise RuntimeError("从臂偏离保持位置，已中止主臂自动对齐。")
+        start = self.activate_alignment()
+        self.stage = "aligning"
+        duration = max(3.0, max(abs(v - start[k]) / (20 if k[1] == 6 else 30) for k, v in self.goal.items()))
+        began = time.monotonic()
+        settled = 0
+        measured = {}
+        # Follow.step checks both followers every cycle. Each SDK write requires
+        # that check to be fresh, so no second polling timer is needed here.
+        while time.monotonic() < began + duration + 5.0:
+            self.guard()
+            tick = time.monotonic()
+            fraction = min((tick - began) / duration, 1.0)
+            self.send_feedback({k: start[k] + fraction * (v - start[k]) for k, v in self.goal.items()})
+            if fraction >= 1.0:
+                measured = self.alignment_feedback()
+                settled = settled + 1 if pose_matches(measured, self.goal) else 0
+                if settled == 2:
+                    self.verify_handover(measured)
+                    return
+            time.sleep(max(0.0, 1 / 30 - (time.monotonic() - tick)))
+        errors = {k: round(v - self.goal[k], 2) for k, v in measured.items()}
+        raise RuntimeError(f"主臂自动对齐超时，各轴偏差（度/mm）{errors}")
 
     def run(self):
         try:
@@ -507,11 +453,9 @@ class LeaderAlignment(threading.Thread):
                     self.arms[s] = connect_leader(s + "leader")
                     stack.callback(self.arms[s].DisconnectPort)
                 try:
-                    if not drive_leaders_to_pose(self, self.goal, self.follower_pose, 30, self.cancelled):
-                        raise RuntimeError("主臂对齐取消")
-                    self.verify_handover()
+                    self.align()
                     self.stage = "aligned"
-                    deadline = time.monotonic() + 45
+                    deadline = time.monotonic() + HANDOVER_TIMEOUT_S
                     while not self.approved.wait(1 / 30):
                         if time.monotonic() > deadline:
                             raise RuntimeError("对齐等待超时，已取消接管")

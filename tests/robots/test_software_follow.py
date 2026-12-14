@@ -44,7 +44,7 @@ def test_sparse_inputs_no_reanchor_or_stale_replay():
     for k in range(9):
         ret = p.plan(target, pos, 1.84 + k / 30)
         if ret:
-            assert 0 < ret[0][0] - pos[0] <= 1700
+            assert 0 < ret[0][0] - pos[0] <= 2500
             pos = (*ret[0], 0)
     assert pos[0] == 10000
     assert p.unverified == set(range(2, 7))
@@ -57,13 +57,15 @@ def test_first_target_is_per_axis_and_not_a_new_zero():
     assert p.unverified == set(range(7))
     cmd = p.plan(frames(sf.TARGET, 1.03, (8000, 1000, 0, 0, 0, 0, 24000)), ZERO, 1.03)
     assert p.unverified == {0, 6}
-    # Only 10 ms elapsed since the last input cycle, so catch-up is 0.5 degree.
-    assert cmd == ((0, 500, 0, 0, 0, 0), None)
+    # Only 10 ms elapsed since the last input cycle, so catch-up is 0.75 degree.
+    assert cmd == ((0, 750, 0, 0, 0, 0), None)
     cmd = p.plan(frames(sf.TARGET, 1.06, (1000, 1000, 0, 0, 0, 0, 1000)), ZERO, 1.06)
     assert cmd == ((1000, 1000, 0, 0, 0, 0), 1000)
     assert not p.unverified
-    with pytest.raises(sf.InhibitError, match="sudden"):
-        p.plan(frames(sf.TARGET, 1.09, (20000, *ZERO[1:])), ZERO, 1.09)
+    cmd = p.plan(frames(sf.TARGET, 1.09, (31001, *ZERO[1:])), ZERO, 1.09)
+    assert cmd == (ZERO[:6], 0)
+    assert p.unverified == {0}
+    assert p.targets[0] is None
 
 
 def test_clamp_and_telemetry():
@@ -171,9 +173,44 @@ def test_dual_follow(tmp_path, monkeypatch):
         tick(1, 64, 300)
         left.JointCtrl.assert_called_once_with(300, 0, 0, 0, 0, 0)
         right.JointCtrl.assert_called_once_with(-300, 0, 0, 0, 0, 0)
+        # One gripper input is bogus. Keep both joint streams active, but
+        # never forward the rejected opening or end the operator session.
+        left.GripperCtrl.reset_mock()
+        clock[0] += 0.05
+        for side, n in zip(sf.SIDES, (600, -600), strict=True):
+            follow.outputs[side].frames = status(now(), 64, 1)
+            width = 120000 if side == "left" else 800
+            follow.inputs[side].frames = frames(sf.TARGET, now(), (n, *ZERO[1:6], width))
+        follow.step()
+        assert follow.info()["blocked"] == [[6], []]
+        left.GripperCtrl.assert_not_called()
+        right.GripperCtrl.assert_called_with(800, 500, 1, 0)
+        left.JointCtrl.assert_called_with(600, 0, 0, 0, 0, 0)
+        right.JointCtrl.assert_called_with(-600, 0, 0, 0, 0, 0)
+        left.JointCtrl.reset_mock()
+        right.JointCtrl.reset_mock()
+        # Feedback lag on the right must freeze BOTH sides before planning.
+        right.GripperCtrl.reset_mock()
+        clock[0] += 0.03
+        for side in sf.SIDES:
+            follow.outputs[side].frames = status(now(), 64, 1)
+            follow.inputs[side].frames = frames(sf.TARGET, now(), (1500, *ZERO[1:6], 1500))
+        follow.outputs["right"].frames[0x2A5] = (now(), struct.pack(">ii", 5600, 0))
+        follow.step()
+        assert all(p.state == "lagging" for p in follow.plans.values())
+        tick(1, 64, 1500)  # The recovery cycle still contains queued targets.
+        for arm in (left, right):
+            arm.JointCtrl.assert_not_called()
+            arm.GripperCtrl.assert_not_called()
+        tick(1, 64, 900)
+        left.JointCtrl.assert_called_once_with(900, 0, 0, 0, 0, 0)
+        right.JointCtrl.assert_called_once_with(-900, 0, 0, 0, 0, 0)
+        left.JointCtrl.reset_mock()
+        right.JointCtrl.reset_mock()
         with pytest.raises(sf.InhibitError, match="lost CAN"):
-            tick(1, 0, 600)
-        left.JointCtrl.assert_called_once()
+            tick(1, 0, 900)
+        left.JointCtrl.assert_not_called()
+        right.JointCtrl.assert_not_called()
         clock[0] += 1
         assert not lease.renew(TOKEN)
         with pytest.raises(sf.InhibitError, match="heartbeat"):
@@ -280,11 +317,76 @@ def test_drift_inhibits_confirmation(monkeypatch):
 
     pose = dict.fromkeys(sf.SIDES, ZERO)
     worker = evo.LeaderAlignment(lambda: None, lambda: pose, pose, dict.fromkeys(sf.SIDES, BOUNDS))
-    monkeypatch.setattr(evo, "read_leader", lambda port: (2001, *ZERO[1:]))
+    monkeypatch.setattr(evo, "read_leader", lambda port: (4001, *ZERO[1:]))
     with pytest.raises(RuntimeError, match="位置"):
         worker.verify_handover()
     with pytest.raises(RuntimeError, match="对齐"):
         worker.confirm()
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_alignment_reuses_settled_pose_but_rechecks_after_confirmation(monkeypatch, drift):
+    from lerobot.robots.piper import evo_alignment as evo
+
+    clk = [100.0]
+    monkeypatch.setattr(
+        evo,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clk[0], time=lambda: clk[0], sleep=lambda s: clk.__setitem__(0, clk[0] + s)
+        ),
+    )
+    pose = dict.fromkeys(sf.SIDES, ZERO)
+    arms = {s + "leader": MagicMock() for s in sf.SIDES}
+    worker = evo.LeaderAlignment(lambda: None, lambda: pose, pose, dict.fromkeys(sf.SIDES, BOUNDS))
+    reads = []
+
+    def read(port):
+        reads.append(worker.stage)
+        if drift and worker.stage == "handover":
+            return (4001, *ZERO[1:])
+        return ZERO
+
+    def confirm(timeout):
+        worker.confirm()
+        return True
+
+    monkeypatch.setattr(evo, "connect_leader", arms.__getitem__)
+    monkeypatch.setattr(evo, "enter_output_standby", lambda arm, timeout, guard: guard())
+    monkeypatch.setattr(evo, "activate_leader_joint_control", lambda arm, request, timeout, guard: request())
+    monkeypatch.setattr(evo, "check_cached_follower_status", lambda arm: None)
+    monkeypatch.setattr(evo, "read_leader", read)
+    monkeypatch.setattr(worker.approved, "wait", confirm)
+    worker.run()
+    assert reads.count("aligning") == 4  # two fresh samples per leader
+    assert reads.count("handover") == 2
+    if drift:
+        assert "位置已变化" in str(worker.error)
+        assert worker.returned_at is None
+    else:
+        assert worker.error is None and worker.returned_at >= 103
+    for arm in arms.values():
+        arm.MasterSlaveConfig.assert_called_once_with(0xFA, 0, 0, 0)
+        arm.DisconnectPort.assert_called_once()
+
+
+@pytest.mark.parametrize("mode,code,age", [(1, 0x40, 0), (2, 0x40, 0), (1, 0, 0), (1, 0x41, 0), (1, 0x40, 1)])
+def test_alignment_drive_health(monkeypatch, mode, code, age):
+    from lerobot.robots.piper import evo_alignment as evo
+
+    monkeypatch.setattr(evo, "time", SimpleNamespace(time=lambda: 10.0))
+    arm = MagicMock()
+    arm.GetArmStatus.return_value = SimpleNamespace(
+        time_stamp=10.0, arm_status=SimpleNamespace(ctrl_mode=mode, mode_feed=1, err_code=0, arm_status=0)
+    )
+    motors = {f"motor_{j}": SimpleNamespace(foc_status_code=0x40) for j in range(1, 7)}
+    motors["motor_6"].foc_status_code = code
+    arm.GetArmLowSpdInfoMsgs.return_value = SimpleNamespace(time_stamp=10.0 - age, **motors)
+    if (mode, code, age) == (1, 0x40, 0):
+        evo.check_cached_follower_status(arm)
+    else:
+        with pytest.raises(RuntimeError):
+            evo.check_cached_follower_status(arm)
 
 
 def test_first_packet_in_batch_and_gap_guard():
@@ -292,7 +394,7 @@ def test_first_packet_in_batch_and_gap_guard():
     p.start_following(ZERO, 1)
     packets = [(0x155, (1.01, bytes(8))), (0x155, (1.02, struct.pack(">ii", 3500, 0)))]
     cmd = p.plan({}, ZERO, 1.03, packets)
-    assert cmd[0][0] == 1500 and 0 not in p.unverified
+    assert cmd[0][0] == 2250 and 0 not in p.unverified
     with pytest.raises(sf.InhibitError, match="discontinuity"):
         p.plan({}, ZERO, 2)
 
@@ -304,14 +406,17 @@ def test_gripper_fault():
         sf.feedback("right", data, 3)
 
 
-def test_gap_gripper_jump_stops():
+def test_gap_gripper_jump_waits_for_local_recovery():
     p = sf.AbsoluteTargets(BOUNDS)
     p.start_following(ZERO, 1)
     p.plan(frames(sf.TARGET, 1.01), ZERO, 1.01)
     for k in range(6):
         p.plan({}, ZERO, 1.11 + k / 10)
-    with pytest.raises(sf.InhibitError, match="夹爪恢复"):
-        p.plan(frames(sf.TARGET, 1.65, (*ZERO[:6], 14000)), ZERO, 1.65)
+    assert p.plan(frames(sf.TARGET, 1.65, (*ZERO[:6], 35001)), ZERO, 1.65) is None
+    assert p.unverified == {6}
+    assert p.plan(frames(sf.TARGET, 1.68, (500, *ZERO[1:6], 35001)), ZERO, 1.68) == ((500, *ZERO[1:6]), None)
+    assert p.plan({0x159: (1.69, struct.pack(">ii", 2000, 0))}, ZERO, 1.69) == (None, 2000)
+    assert not p.unverified
 
 
 def test_evo_role_handshake_and_enable(monkeypatch):
@@ -375,7 +480,7 @@ def test_j5_temporarily_behind_reenters_ramp(sign):
     for tick in range(5, 16):
         before = sent
         sent = run_j5(p, tick, sign * 10000, before)
-        assert abs(sent - before) <= 1667
+        assert abs(sent - before) <= 2500
     assert sent == sign * 10000
 
 
@@ -384,11 +489,11 @@ def test_j5_stall_still_stops():
     p.start_following(ZERO, 1)
     assert run_j5(p, 0, 0, 0) == 0
     with pytest.raises(sf.InhibitError, match="J5.*未有效跟进"):
-        for k in range(1, 16):
+        for k in range(1, 22):
             run_j5(p, k, 8000, 0)
 
 
-def test_j5_previous_command_error_stops_immediately():
+def test_j5_planner_never_writes_outside_five_degrees():
     p = sf.AbsoluteTargets(BOUNDS)
     p.start_following(ZERO, 1)
     run_j5(p, 0, 0, 0)
@@ -412,8 +517,8 @@ def test_j5_high_rate_reversal_respects_feedback():
 
 def test_hold_message_reports_side_axis_and_units():
     hold = dict.fromkeys(sf.SIDES, ZERO)
-    current = dict(hold, right=(*ZERO[:6], 3000))
-    with pytest.raises(sf.InhibitError, match="右从臂 夹爪.*3.00 mm"):
+    current = dict(hold, right=(*ZERO[:6], 5000))
+    with pytest.raises(sf.InhibitError, match="右从臂 夹爪.*5.00 mm"):
         sf.Follow.check_hold(SimpleNamespace(actual=current, hold=hold))
 
 
@@ -447,8 +552,214 @@ def test_gripper_overtravel_keeps_raw_input_but_checks_bounded_output():
     assert p.plan(frames(sf.TARGET, 1.01, (*ZERO[:6], 75530)), seed, 1.02) == (None, 70000)
     assert p.raw[6] == 75530
     assert p.plan(frames(sf.TARGET, 1.03, (*ZERO[:6], 100000)), seed, 1.04) is None
-    with pytest.raises(sf.InhibitError, match="夹爪目标异常"):
-        p.plan(frames(sf.TARGET, 1.05, (*ZERO[:6], 100001)), seed, 1.06)
+    assert p.plan(frames(sf.TARGET, 1.05, (*ZERO[:6], 100001)), seed, 1.06) is None
+    assert p.raw[6] == 100001 and p.unverified == {6}
+    assert p.plan(frames(sf.TARGET, 1.07, (*ZERO[:6], 75530)), seed, 1.08) is None
+    assert not p.unverified
+
+
+@pytest.mark.parametrize("bad", [38001, 96000, -96000])
+def test_bad_axis_cancels_ramp_without_replaying_old_target(bad):
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    p.plan(frames(sf.TARGET, 1.01), ZERO, 1.01)
+    assert p.plan({0x155: (1.04, struct.pack(">ii", 8000, 0))}, ZERO, 1.04)[0][0] == 2250
+    measured = (800, *ZERO[1:])
+    result = p.plan({0x155: (1.07, struct.pack(">ii", bad, 500))}, measured, 1.07)
+    assert result == ((800, 500, 0, 0, 0, 0), None)
+    assert p.unverified == {0}
+    assert p.plan({}, measured, 1.10) is None
+    assert p.plan({0x155: (1.06, struct.pack(">ii", 800, 500))}, measured, 1.11) is None
+    assert p.plan({0x155: (1.12, struct.pack(">ii", 4801, 500))}, measured, 1.12) is None
+    assert p.unverified == {0}
+    assert p.plan({0x155: (1.15, struct.pack(">ii", 1800, 500))}, measured, 1.15)[0][0] == 1800
+    assert not p.unverified
+
+
+def test_recovery_near_feedback_does_not_continue_old_ramp():
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    run_j5(p, 0, 0, 0)
+    assert run_j5(p, 1, 4200, 0) == 4200
+    assert run_j5(p, 2, 100000, 0) == 4200
+    # +4.2 to -0.9 spans 5.1 degrees. Hold at feedback until the old
+    # in-flight reference expires, then follow the new target.
+    assert run_j5(p, 3, -900, 0) == 0
+    for tick in range(4, 8):
+        sent = run_j5(p, tick, -900, 0)
+    assert sent == -900
+
+
+def test_bad_target_does_not_hide_tracking_fault():
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    run_j5(p, 0, 0, 0)
+    run_j5(p, 1, 4200, 0)
+    assert run_j5(p, 2, 100000, 0) == 4200
+    assert 4 in p.unverified
+    with pytest.raises(sf.InhibitError, match="J5.*跟踪误差"):
+        run_j5(p, 3, 100000, -1000)
+
+
+def test_rejected_sample_does_not_mask_stalled_drive():
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    run_j5(p, 0, 0, 0)
+    run_j5(p, 1, 4200, 0)
+    with pytest.raises(sf.InhibitError, match="J5.*未有效跟进"):
+        for k in range(2, 22):
+            run_j5(p, k, 100000, 0)
+
+
+def test_bad_gripper_packet_does_not_stop_joint_or_reopen_gripper():
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    p.plan(frames(sf.TARGET, 1.01), ZERO, 1.01)
+    assert p.plan(frames(sf.TARGET, 1.04, (400, *ZERO[1:6], 35001)), ZERO, 1.04) == ((400, *ZERO[1:6]), None)
+    assert p.unverified == {6}
+    # No new gripper packet. The last value cannot become a command on its own.
+    assert p.plan({}, ZERO, 1.08) is None
+    view = SimpleNamespace(
+        phase="active", plans=dict.fromkeys(sf.SIDES, p), actual=dict.fromkeys(sf.SIDES, ZERO)
+    )
+    assert sf.Follow.info(view)["blocked"] == [[6], [6]]
+
+
+def test_handover_cannot_stack_two_position_tolerances():
+    from lerobot.robots.piper import evo_alignment as evo
+
+    goal = dict.fromkeys(sf.SIDES, ZERO)
+    follower = dict.fromkeys(sf.SIDES, (3500, *ZERO[1:]))
+    leader = dict.fromkeys(sf.SIDES, (7000, *ZERO[1:]))
+    worker = evo.LeaderAlignment(lambda: None, lambda: follower, goal, dict.fromkeys(sf.SIDES, BOUNDS))
+    with pytest.raises(RuntimeError, match="位置已变化"):
+        worker.verify_handover(evo.pose_map(leader))
+
+
+def test_heartbeat_retry_cannot_revive_expired_lease(monkeypatch):
+    now = [10.0]
+    monkeypatch.setattr(sf, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    lease = sf.Lease()
+    lease.claim(TOKEN)
+    now[0] = 10.65
+    assert lease.renew(TOKEN)
+    now[0] = 11.36
+    assert not lease.renew(TOKEN)
+    with pytest.raises(sf.InhibitError, match="heartbeat"):
+        lease.check(TOKEN)
+
+
+def test_home_and_takeover_share_larger_tolerance_without_relaxing_sensor_stability():
+    from lerobot.robots.piper import evo_alignment as evo
+
+    edge = (4000, *ZERO[1:6], 4000)
+    pose = dict.fromkeys(sf.SIDES, ZERO)
+    actual = dict.fromkeys(sf.SIDES, edge)
+    ramp = sf.HomeReturn(pose, ZERO, 0)
+    ramp.goal_sent = 0
+    assert ramp.advance(0.01, actual, 0.01) is not None
+    assert ramp.advance(0.22, actual, 0.22) is None
+    sf.Follow.check_hold(SimpleNamespace(actual=actual, hold=pose))
+    worker = evo.LeaderAlignment(lambda: None, lambda: pose, pose, dict.fromkeys(sf.SIDES, BOUNDS))
+    worker.verify_handover(evo.pose_map(actual))
+    assert evo.HANDOVER_TIMEOUT_S == 120
+    assert evo._RECOVERY_SPAN_RAW == 2000
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    assert p.plan(frames(sf.TARGET, 1.04, edge), ZERO, 1.04) == ((2500, *ZERO[1:6]), 4000)
+    assert not p.unverified
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_large_teaching_step_is_accepted_but_needs_fresh_input_for_long_ramp(sign):
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    run_j5(p, 0, 0, 0)
+    goal = sign * 30_000
+    assert run_j5(p, 1, goal, 0) == sign * 2500
+    assert 4 not in p.unverified
+    assert p.plan({}, tuple(p.pose), 1.09) is None
+    for tick in range(2, 16):
+        before = p.pose[4]
+        assert abs(run_j5(p, tick, goal, before) - before) <= 2500
+    assert p.pose[4] == goal
+    assert run_j5(p, 16, -sign, goal) == goal
+    assert 4 in p.unverified
+
+
+@pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.parametrize("start,goal", [(0, 35000), (70000, 35000)])
+def test_gripper_takes_large_steps_only_with_fresh_samples(gap, start, goal):
+    p = sf.AbsoluteTargets(BOUNDS)
+    actual = (*ZERO[:6], start)
+    p.start_following(actual, 1)
+    p.plan(frames(sf.TARGET, 1.01, actual), actual, 1.01)
+    now = 1.01
+    if gap:
+        for _ in range(6):
+            now += 0.1
+            assert p.plan({}, actual, now) is None
+    sign = 1 if goal > start else -1
+    for offset in (12000, 24000, 35000):
+        now += 0.04
+        packet = {0x159: (now, struct.pack(">ii", goal, 0))}
+        assert p.plan(packet, actual, now) == (None, start + sign * offset)
+        assert p.plan(packet, actual, now + 0.01) is None
+        actual = (*ZERO[:6], start + sign * offset)
+    assert 6 not in p.unverified
+
+
+def test_sparse_joint_restarts_at_the_hold_written_by_another_joint():
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    p.plan(frames(sf.TARGET, 1.01), ZERO, 1.01)
+    cmd = p.plan({0x155: (1.05, struct.pack(">ii", 30000, 0))}, ZERO, 1.05)
+    assert cmd[0][0] == 2500
+    cmd = p.plan({0x156: (1.09, struct.pack(">ii", 500, 0))}, ZERO, 1.09)
+    assert cmd[0][0] == 0
+    cmd = p.plan({0x155: (1.13, struct.pack(">ii", 30000, 0))}, ZERO, 1.13)
+    assert cmd[0][0] == 2500
+
+
+def test_gripper_cap_applies_once_per_cycle_and_restarts_at_feedback():
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    p.plan(frames(sf.TARGET, 1.01), ZERO, 1.01)
+    packets = [(0x159, (t, struct.pack(">ii", width, 0))) for t, width in [(1.02, 35000), (1.03, 70000)]]
+    assert p.plan({}, ZERO, 1.04, packets) == (None, 12000)
+    for tick in range(6):
+        assert p.plan({}, ZERO, 1.14 + tick / 10) is None
+    actual = (*ZERO[:6], 20000)
+    assert p.plan({0x159: (1.67, struct.pack(">ii", 50000, 0))}, actual, 1.67) == (None, 32000)
+
+
+def test_lag_grace_is_bounded_and_does_not_restart_when_side_changes():
+    plans = {s: sf.AbsoluteTargets(BOUNDS) for s in sf.SIDES}
+    for plan in plans.values():
+        plan.start_following(ZERO, 1)
+    sim = SimpleNamespace(plans=plans, actual=dict.fromkeys(sf.SIDES, ZERO), lag_since=None)
+    sim.actual["left"] = (8000, *ZERO[1:])
+    assert not sf.Follow.tracking_ready(sim, 1, 1)
+    sim.actual["left"] = ZERO
+    sim.actual["right"] = (5001, *ZERO[1:])
+    assert not sf.Follow.tracking_ready(sim, 1.09, 1.09)
+    with pytest.raises(sf.InhibitError, match="右从臂 J1.*跟踪误差"):
+        sf.Follow.tracking_ready(sim, 1.11, 1.11)
+    sim.lag_since = None
+    sim.actual["right"] = (8001, *ZERO[1:])
+    with pytest.raises(sf.InhibitError, match="右从臂 J1.*跟踪误差"):
+        sf.Follow.tracking_ready(sim, 2, 2)
+
+
+def test_slow_feedback_recovers_after_old_stall_timeout():
+    p = sf.AbsoluteTargets(BOUNDS)
+    p.start_following(ZERO, 1)
+    run_j5(p, 0, 0, 0)
+    for tick in range(1, 14):
+        run_j5(p, tick, 8000, 0)
+    for tick in range(14, 18):
+        run_j5(p, tick, 8000, p.pose[4])
+    assert p.pose[4] == 8000
 
 
 def test_transition_requires_quiet_on_both_leaders():
