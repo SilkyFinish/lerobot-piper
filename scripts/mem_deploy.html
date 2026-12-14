@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PiPER · 双臂部署</title>
+<style>
+:root{font:15px/1.5 system-ui,"Microsoft YaHei",sans-serif;color:#182d35;background:#f1f4f4;--teal:#006d63;--muted:#546974;--line:#dce3e4}
+*{box-sizing:border-box}body{margin:0}main{max-width:1160px;margin:auto;padding:24px}header,.bar,.buttons{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}header{margin-bottom:18px}h1,h2,p{margin:0}h1{font-size:23px;letter-spacing:-.5px}h2{font-size:16px}
+small,label,.hint{color:var(--muted);font-size:13px}small{font-family:monospace}header span{padding:5px 12px;border-radius:24px;background:#d6eae6;color:var(--teal);font-weight:600}
+header span.motion{background:#ffead3;color:#934400}.layout{display:grid;grid-template-columns:1.45fr 1fr;gap:18px}
+section,dialog{border:1px solid var(--line);background:white;border-radius:14px;padding:18px;min-width:0}
+.feed{background:#14252b;color:white;display:flex;flex-direction:column}.feed small{color:#b7d1d2}
+#frame{position:relative;margin:12px 0;border-radius:8px;overflow:hidden;aspect-ratio:4/3;background:#0a171c;display:grid;place-items:center;color:#a3babb}
+img{width:100%;position:absolute;inset:0;height:100%;object-fit:contain}img:not([src]){display:none}
+#frame b{font-size:13px;position:absolute;inset:auto auto 12px 12px;padding:5px 10px;background:#06171dc9;color:#fff;border-radius:6px}
+#progress{height:4px;border-radius:2px;background:#314850;margin-top:12px}#fill{background:#5edbc6;height:100%;transition:width .15s}
+button,textarea,input{font:inherit;border-radius:8px;border:1px solid #c8d5d7;background:white;color:inherit;padding:9px 12px}
+button{cursor:pointer;font-weight:600}button:not(:disabled):hover{filter:brightness(.94)}button:disabled{opacity:.42;cursor:default}
+button.primary{background:var(--teal);color:white;border-color:transparent}button.danger{background:#ba3434;color:white;border:0;min-width:120px}
+.buttons{margin-top:11px}.buttons button{flex:1;white-space:nowrap}label{display:block;margin-top:15px}
+textarea,input{width:100%;display:block;margin-top:5px;font-size:15px;color:#182d35}textarea{resize:vertical}
+hr{border:0;border-top:1px solid var(--line);margin:15px 0}#msg{margin:12px 0;color:#9a4610;overflow-wrap:anywhere;font-size:14px}
+#telemetry{margin-top:18px;overflow:auto}table{border-collapse:collapse;text-align:right;width:100%;font:14px/2.25 monospace;white-space:nowrap;margin-top:10px}
+th,td{border-top:1px solid var(--line);padding:2px 8px}th:first-child,td:first-child{text-align:left}th{color:var(--muted);font-weight:400}
+tr.pred{color:var(--teal)}dialog{max-width:min(440px,94vw);color:inherit}dialog::backdrop{background:#0a202a99}dialog p{margin-top:12px;white-space:pre-line;overflow-wrap:anywhere}
+@media(max-width:800px){main{padding:12px}.layout{grid-template-columns:1fr}section{padding:13px}.buttons button{font-size:14px}header{position:sticky;top:0;z-index:2;background:#f1f4f4;padding:6px 0}h1{font-size:19px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><h1>PiPER 双臂部署</h1><small>v4_moe_bert · cam_head</small></div><span id="mode">连接中</span><button class="danger" id="stop">停止 · Esc</button></header>
+<div class="layout">
+<section class="feed">
+<div class="bar"><h2>俯视相机</h2><small id="latency">等待推理</small></div>
+<div id="frame">连接设备后显示实时画面<img id="photo" alt="俯视相机"><b id="phase">未连接</b></div>
+<div class="bar"><span id="step">0 / 0 步</span><small id="queries">0 次规划</small></div>
+<div id="progress"><div id="fill"></div></div>
+</section>
+<section>
+<div class="bar"><h2>任务控制</h2><button id="connect">连接设备</button></div>
+<label>训练时的完整任务描述<textarea id="task" rows="2" maxlength="300" placeholder="与训练时的英文或中文原文保持一致"></textarea></label>
+<label>本轮最多执行步数 · 每 16 步重新规划<input type="number" id="steps" min="1" max="3600" value="32"></label>
+<div class="buttons"><button class="primary" id="predict">仅预测</button><button id="pause">暂停</button></div>
+<hr>
+<div class="bar"><h2>从臂控制</h2><small id="permit"></small></div>
+<div class="buttons"><button id="home">回初始位</button><button class="primary" id="execute">开始执行</button></div>
+<p id="msg" role="status"></p>
+<p class="hint">停止会撤销后续指令，机械臂可能继续到达最后目标。网页不能替代硬件急停。暂停后继续会重建策略历史。</p>
+</section>
+</div>
+<section id="telemetry"><div class="bar"><h2>双臂关节与夹爪</h2><small>关节 ° · 夹爪 0 闭 / 1 开</small></div>
+<table><thead><tr><th>通道</th><th>J1</th><th>J2</th><th>J3</th><th>J4</th><th>J5</th><th>J6</th><th>夹爪</th></tr></thead><tbody id="rows"></tbody></table></section>
+</main>
+<dialog id="confirm"><h2>确认现场操作</h2><p id="warning"></p><div class="buttons"><button id="cancel" autofocus>取消</button><button id="accept" class="danger">确认</button></div></dialog>
+<script>
+const $=id=>document.getElementById(id);
+const labels={offline:'未连接',connecting:'连接中',preview:'实时预览',homing:'返回初始位',armed:'等待执行确认',starting:'连接推理服务',running:'运行中',paused:'已暂停'};
+const token=crypto.randomUUID();
+let statusView=null, own=false, pending=null, last=0, pulseBusy=false, error='';
+async function send(cmd,keepalive=false){
+ const res=await fetch('/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,...cmd}),keepalive});
+ if(!res.ok)throw Error((await res.json()).detail||'请求失败');
+}
+function message(text){error=text;$('msg').textContent=text}
+function stop(){
+ pending=null;$('confirm').close();own=false;
+ send({op:'stop'},true).catch(()=>message('停止请求未送达，请检查现场急停'));
+}
+async function request(cmd){
+ try{
+  message('');
+  await send(cmd);
+  if(['home','predict'].includes(cmd.op))own=true;
+ }catch(e){message(e.message)}
+}
+function act(op){
+ const s=statusView;if(!s||pending)return;
+ const cmd={op,version:s.version,home:s.home,task:$('task').value.trim(),steps:Number($('steps').value)};
+ if(['predict','execute'].includes(op)&&(!cmd.task||!$('steps').checkValidity()||!cmd.steps))return message('请填写任务描述和有效步数');
+ if(op==='home'||op==='execute'||(op==='resume'&&s.live)){
+  pending=cmd;
+  const target=op==='home'?'两台从臂将平滑返回初始位。\n关节角 (°) '+s.home.slice(0,6).map(x=>(x/1000).toFixed(2)).join(' / ')+'\n夹爪 '+s.home[6]/1000+' mm':
+  (op==='resume'?'将重建历史，重新预测剩余 '+(s.steps-s.step)+' 步。\n'+s.task:'模型将控制两台从臂，最多 '+cmd.steps+' 步。\n'+cmd.task);
+  $('warning').textContent=target+'\n\n请确认工作区无人、无障碍，已准备好硬件急停。';
+  $('confirm').showModal();
+ }else request(cmd);
+}
+$('accept').onclick=()=>{const cmd=pending;if(cmd){pending=null;$('confirm').close();request({...cmd,confirmed:true})}};
+$('cancel').onclick=()=>{pending=null;$('confirm').close()};
+$('connect').onclick=()=>act(statusView.mode==='offline'?'connect':'disconnect');
+$('pause').onclick=()=>act(statusView.mode==='paused'?'resume':'pause');
+for(const key of ['home','execute','predict'])$(key).onclick=()=>act(key);
+$('stop').onclick=stop;
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();stop()}});
+window.addEventListener('pagehide',()=>{if(own)stop()});
+setInterval(async()=>{
+ if(!own||pulseBusy)return;
+ if(performance.now()-last>600){stop();return}
+ pulseBusy=true;
+ try{await send({op:'pulse'})}catch{own=false}finally{pulseBusy=false}
+},170);
+function render(s){
+ statusView=s;last=performance.now();
+ const m=s.mode, preview=m==='preview', armed=m==='armed';
+ if(s.jpg)$('photo').src='data:image/jpeg;base64,'+s.jpg;else $('photo').removeAttribute('src');
+ $('mode').textContent=s.live?'真机执行':(m==='homing'||armed?'已授权从臂':m==='running'?'仅预测':'只读');
+ $('mode').className=s.live||m==='homing'||armed?'motion':'';
+ $('phase').textContent=labels[m]+(s.waiting?' · 等待响应':'');
+ $('connect').textContent=m==='offline'?'连接设备':'断开设备';
+ $('connect').disabled=!(preview||m==='offline');
+ $('task').disabled=$('steps').disabled=!(preview||armed||m==='offline');
+ $('predict').disabled=!preview;
+ $('pause').disabled=!own||!['running','paused'].includes(m);
+ $('pause').textContent=m==='paused'?'继续':'暂停';
+ $('home').disabled=!s.allow_motion||!preview;
+ $('execute').disabled=!s.allow_motion||!armed||!own;
+ $('permit').textContent=s.allow_motion?'需现场确认':'未启用写入';
+ $('msg').textContent=error||s.message;
+ $('latency').textContent=s.queries?s.latency_ms+' ms · 最近一次':'等待推理';
+ $('step').textContent=s.step+' / '+s.steps+' 步';
+ $('queries').textContent=s.queries+' 次规划';
+ $('fill').style.width=(s.steps?100*s.step/s.steps:0)+'%';
+ const rows=[];
+ for(let side=0;side<2;side++)for(const pred of [false,true]){
+  const row=document.createElement('tr');if(pred)row.className='pred';
+  row.insertCell().textContent=(side?'右臂':'左臂')+(pred?'预测':'反馈');
+  for(let j=0;j<7;j++){const x=(pred?s.target:s.state)[side*7+j];row.insertCell().textContent=x==null?'—':(j===6?x:x*180/Math.PI).toFixed(2)}
+  rows.push(row)
+ }
+ $('rows').replaceChildren(...rows);
+}
+async function refresh(){
+ try{const res=await fetch('/status',{signal:AbortSignal.timeout(700)});if(!res.ok)throw Error();render(await res.json())}
+ catch{$('mode').textContent='页面失联';if(own)stop()}
+ finally{setTimeout(refresh,100)}
+}
+refresh();
+</script>
+</body></html>

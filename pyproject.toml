@@ -96,6 +96,7 @@ dependencies = [
 # Optional dependencies
 [project.optional-dependencies]
 piper-web = ["fastapi>=0.110,<1", "uvicorn>=0.29,<1", "pydantic>=2,<3", "piper_sdk>=0.6.1,<0.7", "pyrealsense2>=2.55,<3"]
+piper-deploy = ["lerobot[piper-web]", "websockets>=15,<17", "msgpack>=1.0,<2"]
 piper-export = ["h5py>=3.10,<4", "pyarrow>=14"]
 
 # Common
