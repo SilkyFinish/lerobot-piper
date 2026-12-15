@@ -229,6 +229,7 @@ function controls(){
   el("phase").textContent=!online?"状态未知":f?phases[f.phase]||"处理中":owner?"请求中":"未开启";
   let hint="先选择回位目标，再开启跟随。全零位仅将关节归零，夹爪使用初始开度。";
   if(f)hint="正在返回"+goal+"，先从臂、后主臂。请远离全部机械臂和夹爪。";
+  if(f?.phase==="checking")hint=f.recovery?f.recovery+"。请勿接触机械臂。":"正在检查四台臂的角色和控制状态。";
   if(f?.phase==="aligned")hint=goal+"已核验。请在 "+f.handover_timeout_s+" 秒内确认跟随，或点停止结束本次回位。";
   if(f?.phase==="handover")hint="正在等待左右主臂结束反馈。保持双手离开主臂，显示“已开启”后再操作。";
   if(f?.phase==="active"){
@@ -345,9 +346,9 @@ function ask(op){
   const homing=homeOps.includes(op);
   el("armTitle").textContent=homing?el(op).textContent+" · 四台臂将移动":"确认切换到手动示教";
   el("armDetail").textContent=homing?
-    "先两台从臂，再两台主臂。"+homeText(op,current)+(op==="home_joint_zero"?"此操作不会改写编码器零点。":"")+
+    "确认后会自动恢复空闲主臂的示教输入角色，并将已结束示教的从臂切回 CAN。先移动从臂，再移动主臂。"+homeText(op,current)+(op==="home_joint_zero"?"此操作不会改写编码器零点。":"")+
     "请松开主臂，确认夹爪空载，左右两侧完整路径均已清空，实体急停可用。到位后需单独开启跟随。":
-    "切回示教时会等待两侧反馈停止，最长 3 秒。待显示“已开启”再接触主臂。首帧偏差过大或后续目标异常时，仅对应轴暂停跟随，其他轴可能继续运动。";
+    "切回示教时会等待两侧反馈停止，最长 5 秒。待显示“已开启”再接触主臂。首帧偏差过大或后续目标异常时，仅对应轴暂停跟随，其他轴可能继续运动。";
   el("armConfirm").textContent=homing?"确认"+el(op).textContent:"确认跟随";
   armDialog.showModal();
 }

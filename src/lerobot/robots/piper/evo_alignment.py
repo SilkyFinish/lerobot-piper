@@ -41,8 +41,9 @@ POSE_TOLERANCE_RAW = round(POSE_TOLERANCE * 1000)
 _MEASURED_MARGIN_RAW = 3000
 LEADER_INPUT_MARGIN_RAW = 5000  # For incoming teaching data only, never for output.
 _RECHECK_INTERVAL = 0.025
-_RECHECK_BUDGET = 0.30
-_RECHECK_SAMPLES = 5
+_RECHECK_BUDGET = 0.60
+_RECHECK_SAMPLES = 12
+_ROLE_SETUP_TIMEOUT_S = 5.0
 _RECOVERY_SAMPLES = 3
 
 
@@ -242,14 +243,26 @@ def gripper_command(width, limits):
     return min(high, max(low, width))
 
 
+def leader_joint_bounds(axis, low, high, margin=LEADER_INPUT_MARGIN_RAW):
+    """Station PiPER J5 reads up to ±75° even with the SDK's ±69.901° command profile."""
+    if axis != 4:
+        return low - margin, high + margin
+    # Bridge only the station's ±1.22 rad SDK profile. Do not widen custom profiles.
+    if (low, high) == (-69_901, 69_901):
+        return -75_000, 75_000
+    return max(-75_000, low - margin), min(75_000, high + margin)
+
+
 def pose_limit_issue(values, limits, *, leader=False):
     """Report every outlier using the unrounded feedback, not a clipped command."""
     errors = []
     for i, (value, (lo, hi)) in enumerate(zip(values, limits, strict=True)):
         # The teaching handle can report slightly beyond the nominal stroke.
         margin = LEADER_INPUT_MARGIN_RAW if leader and i == 6 else _MEASURED_MARGIN_RAW
-        lower = lo - margin
-        upper = hi + margin
+        if leader and i < 6:
+            lower, upper = leader_joint_bounds(i, lo, hi, margin)
+        else:
+            lower, upper = lo - margin, hi + margin
         if not lower <= value <= upper:
             axis, unit = ("夹爪", " mm") if i == 6 else (f"J{i + 1}", "°")
             errors.append(
@@ -287,6 +300,7 @@ class LeaderAlignment(threading.Thread):
         self.arms = {}
         self.touched = set()
         self.last_mode = {}
+        self.last_j5 = {}
         self.stage = "standby"
         self.approved = threading.Event()
         self.error = None
@@ -370,12 +384,22 @@ class LeaderAlignment(threading.Thread):
             self.guard()
             # Latch the measured position BEFORE enabling, never the remote goal.
             arm.JointCtrl(*seed[s][:6])
-            activate_leader_joint_control(arm, lambda side=s: self.request_mode(side), 3.0, self.guard)
+            self.last_j5[s] = seed[s][4]
+            activate_leader_joint_control(
+                arm, lambda side=s: self.request_mode(side), _ROLE_SETUP_TIMEOUT_S, self.guard
+            )
         return pose_map(seed)
 
     def send_feedback(self, command):
         for side in SIDES:
             check_cached_follower_status(self.arms[side])
+            # An outlying J5 seed may only return inward. Clipping the initial
+            # hold to the SDK profile would introduce a step at enable.
+            low, high = self.limits[side][4]
+            previous = self.last_j5.get(side, 0)
+            j5 = round(command[side, 4] * 1000)
+            if not min(low, previous) <= j5 <= max(high, previous):
+                raise RuntimeError(f"{side}leader: J5 回位指令越界")
         for side in SIDES:
             if time.monotonic() - self.last_mode[side] >= 1.0:
                 self.request_mode(side)
@@ -383,6 +407,7 @@ class LeaderAlignment(threading.Thread):
             goal = [round(command[side, i] * 1000) for i in range(7)]
             self.guard()
             arm.JointCtrl(*goal[:6])
+            self.last_j5[side] = goal[4]
             self.guard()
             arm.GripperCtrl(gripper_command(goal[6], self.limits[side]), 500, 1, 0)
 
@@ -418,7 +443,7 @@ class LeaderAlignment(threading.Thread):
         for side in SIDES:
             self.guard()
             self.touched.add(side)
-            enter_output_standby(self.arms[side], 3.0, self.guard)
+            enter_output_standby(self.arms[side], _ROLE_SETUP_TIMEOUT_S, self.guard)
         self.alignment_feedback()  # Validate both measured starting poses before enabling either arm.
         if not pose_matches(self.follower_pose(), self.goal):
             raise RuntimeError("从臂偏离保持位置，已中止主臂自动对齐。")

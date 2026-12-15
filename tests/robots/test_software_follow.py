@@ -223,6 +223,7 @@ def test_dual_follow(tmp_path, monkeypatch):
 @pytest.mark.parametrize("op", ["home_preset", "home_joint_zero"])
 def test_control_api(tmp_path, op):
     from fastapi.testclient import TestClient
+
     from scripts.mem_collect import HOME_POSE, Recorder, create_app
 
     rec = Recorder(tmp_path)
@@ -780,5 +781,223 @@ def test_transition_requires_quiet_on_both_leaders():
     assert not sf.leader_buses_quiet(buses, 5.68, 0.68)
     assert sf.leader_buses_quiet(buses, 5.81, 0.81)
     buses["right"].frames[sf.STATUS] = (7.99, bytes(8))
+    assert not sf.leader_buses_quiet(buses, 8, 3)
     with pytest.raises(sf.InhibitError, match="右主臂"):
-        sf.leader_buses_quiet(buses, 8, 3)
+        sf.leader_buses_quiet(buses, 8, 5)
+
+
+STOPPED_TEACH = bytes.fromhex("0200010201000000")
+
+
+@pytest.fixture
+def startup(tmp_path, monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr(sf, "time", SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0]))
+    monkeypatch.setattr(sf, "LOCK", tmp_path / "test.lock")
+    monkeypatch.setattr(sf, "verify_ports", lambda: None)
+    monkeypatch.setattr(sf, "station_limits", lambda _: BOUNDS)
+    monkeypatch.setattr(sf, "Monitor", lambda *args: MagicMock(frames={}, packets=None))
+    restore = MagicMock()
+    monkeypatch.setattr(sf, "restore_leader_input", restore)
+    arms = {s: MagicMock() for s in sf.SIDES}
+    for side, arm in arms.items():
+        arm.piper.GetCanName.return_value = side + "follower"
+        arm.piper.GetPiperFirmwareVersion.return_value = "S-V1.9-1"
+    lease = sf.Lease()
+    lease.claim(TOKEN)
+    follow = sf.Follow(SimpleNamespace(arms=arms), lease, TOKEN, ZERO)
+
+    def tick(teach=None, enabled=0, leader=False, change=None, pulse=True):
+        clock[0] += 0.05
+        now = clock[0]
+        if pulse:
+            assert lease.renew(TOKEN)
+        for side in sf.SIDES:
+            follow.outputs[side].frames = status(now, enabled, 1) if side == "left" else status(now)
+        if teach is not None:
+            follow.outputs["left"].frames[sf.STATUS] = (now, teach)
+        if leader:
+            follow.inputs["right"].frames.update(status(now))
+        if change:
+            change(follow, now)
+        follow.step()
+
+    try:
+        yield follow, tick, restore
+    finally:
+        follow.close()
+
+
+def assert_no_motion(follow):
+    for arm in follow.arm.values():
+        arm.JointCtrl.assert_not_called()
+        arm.GripperCtrl.assert_not_called()
+        arm.EnableArm.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [0, 64])
+def test_home_recovers_both_roles_before_arming(startup, enabled):
+    follow, tick, restore = startup
+    left, right = follow.arm.values()
+    for _ in range(12):
+        tick(STOPPED_TEACH, enabled, leader=True)
+    restore.assert_called_once_with("rightleader")
+    left.MotionCtrl_2.assert_not_called()
+    right.MotionCtrl_2.assert_not_called()
+    assert_no_motion(follow)
+    assert left.SearchPiperFirmwareVersion.call_count == bool(enabled)
+    # The real switch produces a brief teaching burst, then the stationary arm goes quiet.
+    tick(STOPPED_TEACH, enabled, change=lambda f, t: f.inputs["right"].frames.update(frames(sf.TARGET, t)))
+    for _ in range(7):
+        tick(STOPPED_TEACH, enabled)
+    left.MotionCtrl_2.assert_called_once_with(1, 1, 20, 0)
+    right.MotionCtrl_2.assert_not_called()
+    assert follow.phase == "checking"
+    assert_no_motion(follow)
+    tick(enabled=enabled)
+    assert follow.phase == "arming"
+    right.MotionCtrl_2.assert_called_once_with(1, 1, 20, 0)
+    left.MotionCtrl_2.assert_called_once_with(1, 1, 20, 0)
+    restore.assert_called_once_with("rightleader")
+    assert_no_motion(follow)
+    with pytest.raises(sf.InhibitError, match="teaching"):
+        tick(STOPPED_TEACH, enabled)
+
+
+@pytest.mark.parametrize("missing", ["leader", "follower", "firmware"])
+def test_role_timeout_never_blindly_retries_or_enables(startup, missing):
+    follow, tick, restore = startup
+    if missing == "firmware":
+        follow.arm["left"].GetPiperFirmwareVersion.return_value = -0x4AF
+    with pytest.raises(sf.InhibitError, match="角色恢复超时"):
+        for i in range(105):
+            tick(STOPPED_TEACH, 64, leader=missing == "leader" and i < 12)
+    assert restore.call_count == (missing == "leader")
+    assert follow.arm["left"].MotionCtrl_2.call_count == (missing == "follower")
+    assert_no_motion(follow)
+
+
+@pytest.mark.parametrize("reason", ["busy", "motion", "fault", "drive", "old", "other", "pulse", "leader"])
+def test_recovery_does_not_take_over_uncertain_arms(startup, reason):
+    follow, tick, restore = startup
+    if reason == "old":
+        follow.arm["left"].GetPiperFirmwareVersion.return_value = "S-V1.8-8"
+
+    def disturb(f, now):
+        data = f.outputs["left"].frames
+        if reason == "busy":
+            data[sf.STATUS] = (now, bytes.fromhex("0200010101000000"))
+        if reason == "fault":
+            data[sf.STATUS] = (now, bytes.fromhex("0205010201000001"))
+        if reason == "drive":
+            data[sf.DRIVES[1]] = (now, bytes(8))
+        if reason == "motion":
+            data[sf.POSE[0]] = (now, struct.pack(">ii", 900, 0))
+        if reason == "other":
+            f.outputs["right"].frames.update(frames(sf.TARGET, now))
+        if reason == "leader":
+            f.inputs["right"].frames.update(status(now, 64, 1))
+
+    with pytest.raises(sf.InhibitError):
+        for i in range(15):
+            tick(STOPPED_TEACH, 64, leader=True, change=disturb if i >= 6 else None, pulse=reason != "pulse")
+    restore.assert_not_called()
+    for arm in follow.arm.values():
+        arm.MotionCtrl_2.assert_not_called()
+    assert_no_motion(follow)
+
+
+def test_stopped_teach_is_not_normal_feedback():
+    data = status(10, 64)
+    data[sf.STATUS] = (10, STOPPED_TEACH)
+    with pytest.raises(sf.InhibitError, match="teaching"):
+        sf.feedback("leftfollower", data, 10)
+
+
+def test_leader_config_matches_zero_offset_sdk_frame(monkeypatch):
+    sock = MagicMock()
+    monkeypatch.setattr(sf, "socket", SimpleNamespace(AF_CAN=1, SOCK_RAW=2, CAN_RAW=3, socket=sock))
+    can = sock.return_value.__enter__.return_value
+    can.send.return_value = 16
+    sf.restore_leader_input("rightleader")
+    can.bind.assert_called_once_with(("rightleader",))
+    can.send.assert_called_once_with(struct.pack("=IB3x8s", 0x470, 8, bytes.fromhex("fa00000000000000")))
+
+
+@pytest.mark.parametrize("j5", [-75000, -74961, 74406, 74961, 75000, 75001, -75001])
+def test_j5_teaching_range_is_distinct_from_output(j5):
+    limits = list(BOUNDS)
+    limits[4] = (-69901, 69901)
+    pose = (*ZERO[:4], j5, 0, 0)
+    assert bool(sf.pose_limit_issue(pose, limits, leader=True)) == (abs(j5) > 75000)
+    assert "J5" in sf.pose_limit_issue(pose, limits)
+    plan = sf.AbsoluteTargets(limits)
+    seed = (*ZERO[:4], 69000 if j5 > 0 else -69000, 0, 0)
+    plan.start_following(seed, 0.0)
+    assert plan._accept(4, j5, 0.01, seed[4]) == (abs(j5) <= 75000)
+    assert plan.raw[4] == j5
+    if plan.targets[4] is not None:
+        assert abs(plan.targets[4]) == 69901
+
+
+def test_teacher_switch_requires_new_drives_and_pose(startup):
+    follow, tick, _ = startup
+    for _ in range(12):
+        tick(STOPPED_TEACH)
+    left = follow.arm["left"]
+    left.MotionCtrl_2.assert_called_once()
+    stamp = follow.outputs["left"].frames[sf.DRIVES[0]]
+    tick(change=lambda f, t: f.outputs["left"].frames.update({sf.DRIVES[0]: stamp}))
+    assert follow.phase == "checking"
+    assert "leftfollower" in follow.info()["recovery"]
+    assert_no_motion(follow)
+    tick()
+    assert follow.phase == "arming"
+    with pytest.raises(sf.InhibitError, match="mode changed"):
+        tick(bytes(8))
+    left.MotionCtrl_2.assert_called_once()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_leader_j5_overhang_only_moves_inward(monkeypatch, sign):
+    from lerobot.robots.piper import evo_alignment as evo
+
+    goal = dict.fromkeys(sf.SIDES, ZERO)
+    limits = list(BOUNDS)
+    limits[4] = (-69901, 69901)
+    worker = evo.LeaderAlignment(lambda: None, lambda: goal, goal, dict.fromkeys(sf.SIDES, limits))
+    worker.arms = {s: MagicMock() for s in sf.SIDES}
+    monkeypatch.setattr(evo, "read_leader", lambda port: (*ZERO[:4], sign * 74961, 0, 0))
+    monkeypatch.setattr(evo, "activate_leader_joint_control", lambda arm, request, timeout, guard: request())
+    monkeypatch.setattr(evo, "check_cached_follower_status", lambda arm: None)
+    start = worker.activate_alignment()
+    for arm in worker.arms.values():
+        arm.JointCtrl.assert_called_once_with(*ZERO[:4], sign * 74961, 0)
+    worker.send_feedback({**start, ("right", 4): sign * 73.0})
+    with pytest.raises(RuntimeError, match="J5"):
+        worker.send_feedback(start)
+    for arm in worker.arms.values():
+        assert arm.JointCtrl.call_count == 2
+    worker.send_feedback(evo.pose_map(goal))
+    with pytest.raises(RuntimeError, match="J5"):
+        worker.send_feedback(start)
+
+
+def test_recheck_can_recover_after_five_outliers(monkeypatch):
+    from lerobot.robots.piper import evo_alignment as evo
+
+    clock = [0.0]
+    monkeypatch.setattr(
+        evo,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)),
+    )
+    goal = dict.fromkeys(sf.SIDES, ZERO)
+    worker = evo.LeaderAlignment(lambda: None, lambda: goal, goal, dict.fromkeys(sf.SIDES, BOUNDS))
+    outlier = (*ZERO[:4], 75001, 0, 0)
+    samples = iter([outlier] * 7 + [ZERO] * 3)
+    monkeypatch.setattr(evo, "read_leader", lambda _: next(samples))
+    assert worker._read("left") == ZERO
+    monkeypatch.setattr(evo, "read_leader", lambda _: outlier)
+    with pytest.raises(RuntimeError, match="复核未通过"):
+        worker._read("right")

@@ -15,12 +15,14 @@
 """PiPER 5880 software teleoperation, adapted from Evo-RL HIL takeover.
 
 The recorder owns the followers. Leader SDK access is confined to the
-explicitly requested alignment worker. Otherwise both leaders are read-only.
+explicitly requested alignment worker. Confirmed home may also restore a
+standby leader with one role frame before arming either follower.
 """
 
 import fcntl
 import math
 import os
+import re
 import socket
 import struct
 import threading
@@ -30,12 +32,13 @@ from pathlib import Path
 
 from .evo_alignment import (
     HANDOVER_TIMEOUT_S,
-    LEADER_INPUT_MARGIN_RAW,
+    PIPER_ROLE_LEADER,
     POSE_TOLERANCE,
     POSE_TOLERANCE_RAW,
     SIDES,
     LeaderAlignment,
     gripper_command,
+    leader_joint_bounds,
     pose_limit_issue,
 )
 
@@ -60,7 +63,8 @@ GRIPPER_STEP_UM = 12_000  # per fresh control cycle, never per CAN frame
 MAX_TRANSIENT_LAG_MDEG = 8_000
 TRACKING_GRACE_S = 0.10
 ROLE_QUIET_S = 0.30
-ROLE_TIMEOUT_S = 3.0
+ROLE_TIMEOUT_S = 5.0
+RECOVERY_STILL_RAW = 500  # 0.5 degree / mm over the entire observation window
 SPEED_RATIO = 20
 LOCK = "/tmp/evo-rl-piper-openpi.lock"
 # Linux x86_64 SO_TIMESTAMPNS. Use the kernel receive time, never the drain time.
@@ -141,14 +145,20 @@ def position(frames, ids):
     return (*joints, abs(struct.unpack_from(">i", frames[ids[3]][1])[0]))
 
 
-def feedback(port, frames, now):
+def stopped_teaching(status):
+    # ctrl_mode=TEACH and teach_status=STOP_RECORDING. Never interrupt recording or replay.
+    return status[0] == 2 and status[3] == 2
+
+
+def feedback(port, frames, now, *, allow_stopped_teach=False):
     for mid in (*POSE, STATUS, *DRIVES):
         if mid not in frames or not 0 <= now - frames[mid][0] <= (0.25 if mid in DRIVES else 0.10):
             raise InhibitError(f"{port}: stale RX {mid:#x}")
     if frames[POSE[3]][1][6] & 0x3F:
         raise InhibitError(f"{port}: gripper fault {frames[POSE[3]][1].hex()}")
     status = frames[STATUS][1]
-    if status[0] not in (0, 1) or status[1] or status[3] not in (0, 2) or any(status[6:]):
+    normal = status[0] in (0, 1) and status[3] in (0, 2)
+    if status[1] or any(status[6:]) or not (normal or (allow_stopped_teach and stopped_teaching(status))):
         raise InhibitError(f"{port}: mode / teaching / fault {status.hex()}")
     drives = tuple(frames[m][1][5] for m in DRIVES)
     if any(v & 0xBF for v in drives):
@@ -202,7 +212,8 @@ class AbsoluteTargets:
         if axis == 6:
             plausible = 0 <= value <= MAX_LEADER_GRIPPER_TARGET_RAW
         else:
-            plausible = low - LEADER_INPUT_MARGIN_RAW <= value <= high + LEADER_INPUT_MARGIN_RAW
+            lower, upper = leader_joint_bounds(axis, low, high)
+            plausible = lower <= value <= upper
         # Compare executable values. Handle overtravel must not look like a jump.
         goal = min(high, max(low, value))
         if prior is None:
@@ -496,6 +507,131 @@ def leader_buses_quiet(inputs, now, elapsed):
     return elapsed >= ROLE_QUIET_S and not pending
 
 
+def restore_leader_input(port):
+    # SDK MasterSlaveConfig(0xFA, 0, 0, 0). A single nonblocking frame avoids
+    # starting/stopping a second SDK reader in the recorder's control loop.
+    frame = struct.pack("=IB3xB7x", 0x470, 8, PIPER_ROLE_LEADER)
+    with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as sock:
+        sock.bind((port,))
+        sock.setblocking(False)
+        if sock.send(frame) != len(frame):
+            raise InhibitError(f"{port}: 示教角色请求发送失败")
+
+
+class RoleRecovery:
+    """Only entered by confirmed home. Observe, request once, await positive evidence."""
+
+    def __init__(self):
+        self.observed = {}
+        self.requested = {}
+        self.firmware_queries = set()
+        self.message = ""
+        self.waiting = []
+        self.leaders = []
+        self.followers = []
+
+    def check_still(self, port, pose, drives, tick):
+        since, start, flags = self.observed.setdefault(port, (tick, pose, drives))
+        if drives != flags or any(abs(x - y) > RECOVERY_STILL_RAW for x, y in zip(pose, start, strict=True)):
+            raise InhibitError(f"{port}: 角色恢复时位置或使能状态变化，请停止操作并检查")
+        return tick - since >= ROLE_QUIET_S
+
+    def check_firmware(self, follow, side):
+        if side not in self.firmware_queries:
+            follow.write(side, "SearchPiperFirmwareVersion")
+            self.firmware_queries.add(side)
+            return False
+        version = follow.arm[side].GetPiperFirmwareVersion()
+        match = re.fullmatch(r"S-V(\d+)\.(\d+)-(\d+)", str(version))
+        if not match:
+            return False
+        if tuple(map(int, match.groups())) < (1, 8, 9):
+            raise InhibitError(f"{side}follower: 固件 {version}，不能带使能切换，请现场检查")
+        return True
+
+    def check_follower(self, follow, side, state, tick):
+        port = side + "follower"
+        frames = follow.outputs[side].frames
+        pose, mode, drives = state
+        teach = stopped_teaching(frames[STATUS][1])
+        if any(drives) and not (all(drives) and (mode or teach)):
+            raise InhibitError(f"{port}: unexpected drive state, check other controller")
+        if not teach and port not in self.observed:
+            return
+        still = self.check_still(port, pose, drives, tick)
+        if port in self.requested:
+            after = self.requested[port]
+            if not mode or any(frames[m][0] <= after for m in (STATUS, *DRIVES, *POSE)):
+                self.waiting.append(f"{port} 等待 CAN 关节模式及新反馈")
+        elif not teach:
+            raise InhibitError(f"{port}: 示教状态意外变化")
+        elif any(drives) and not self.check_firmware(follow, side):
+            self.waiting.append(f"{port} 等待固件版本")
+        elif not still:
+            self.waiting.append(f"{port} 确认静止")
+        else:
+            self.followers.append(side)
+
+    def check_leader(self, follow, side, tick, now):
+        port = side + "leader"
+        frames = follow.inputs[side].frames
+        packet = frames.get(STATUS)
+        if port in self.requested:
+            # A dead bus is also silent. Require a new teaching joint frame.
+            after = self.requested[port]
+            if not any(m in frames and after < frames[m][0] <= now for m in TARGET[:3]):
+                self.waiting.append(f"{port} 等待示教输入帧")
+            if packet and packet[0] > after and (packet[1][0] or packet[1][3]):
+                raise InhibitError(f"{port}: 恢复示教时出现其他控制模式")
+            return
+        if port not in self.observed:
+            if not packet or now - packet[0] >= ROLE_QUIET_S:
+                return
+            if now - packet[0] > 0.10:
+                self.waiting.append(f"{port} 等待反馈停止")
+                return
+        pose, _, drives = feedback(port, frames, now)
+        if packet[1][0] != 0 or packet[1][3] or any(drives) or any(m in frames for m in TARGET):
+            raise InhibitError(f"{port}: 主臂不在空闲待机，不能自动切换示教角色")
+        issue = pose_limit_issue(pose, follow.plans[side].limits, leader=True)
+        if issue:
+            raise InhibitError(f"{port}: {issue}")
+        if self.check_still(port, pose, drives, tick):
+            self.leaders.append(port)
+        else:
+            self.waiting.append(f"{port} 确认静止")
+
+    def ready(self, follow, state, tick, now):
+        elapsed = tick - follow.started
+        quiet = leader_buses_quiet(follow.inputs, now, elapsed)
+        self.waiting.clear()
+        self.leaders.clear()
+        self.followers.clear()
+        for side in SIDES:
+            self.check_follower(follow, side, state[side], tick)
+            self.check_leader(follow, side, tick, now)
+        self.message = "。".join(self.waiting)
+        if elapsed >= ROLE_TIMEOUT_S:
+            raise InhibitError("角色恢复超时。" + self.message)
+        if self.waiting:
+            return False
+        # Validate both sides before changing roles. Restore leaders first, so
+        # a failed leader handoff never starts a follower mode change.
+        if self.leaders:
+            port = self.leaders[0]
+            follow.check_write()
+            self.requested[port] = time.time()
+            restore_leader_input(port)
+            return False
+        if not quiet:
+            return False
+        for side in self.followers:
+            self.requested[side + "follower"] = time.time()
+            follow.write(side, "MotionCtrl_2", 1, 1, SPEED_RATIO, 0)
+            follow.mode_requested[side] = tick
+        return not self.followers
+
+
 class Follow:
     """Station-specific, deliberately separate from passive BiPiper.connect()."""
 
@@ -507,6 +643,7 @@ class Follow:
         self.phase = "checking"
         self.stack = ExitStack()
         self.started = self.previous = time.monotonic()
+        self.recovery = RoleRecovery()
         self.mode_requested = {}
         self.enabling = set()
         self.last_drives = {}
@@ -574,6 +711,7 @@ class Follow:
             rows.append(telemetry(leader, self.actual.get(s, [None] * 7)))
         return {
             "phase": phase,
+            "recovery": self.recovery.message if phase == "checking" else "",
             "tolerance": POSE_TOLERANCE,
             "handover_timeout_s": HANDOVER_TIMEOUT_S,
             "sides": [[self.plans[s].state, self.plans[s].count] for s in SIDES],
@@ -603,36 +741,42 @@ class Follow:
                         f"反馈 {x / 1000:.2f}{unit}，偏差 {(x - y) / 1000:+.2f}{unit}"
                     )
 
-    def write(self, side, method, *args):
+    def check_write(self):
         self.lease.check(self.token, require_pulse=True)
         if time.monotonic() - self.previous > 0.10:
             raise InhibitError("Control cycle exceeded deadline")
+
+    def write(self, side, method, *args):
+        self.check_write()
         getattr(self.arm[side], method)(*args)
 
     def write_gripper(self, side, width):
         value = gripper_command(width, self.plans[side].limits)
         self.write(side, "GripperCtrl", value, 500, 1, 0)
 
-    def setup(self, state, tick):
-        if tick - self.started > 6:
+    def setup(self, state, tick, now):
+        if self.phase == "arming" and tick - self.arming_since > 8:
             raise InhibitError("CAN control or drive enable timeout")
         if any(any(m in out.frames for m in TARGET) for out in self.outputs.values()):
             raise InhibitError("Follower bus already receiving motion targets")
         if self.phase == "checking":
-            for side in SIDES:
-                _, _, drives = state[side]
-                if any(drives) and not (all(drives) and state[side][1]):
-                    raise InhibitError(f"{side}: unexpected drive state, check other controller")
+            if not self.recovery.ready(self, state, tick, now):
+                return
+            for reader in self.inputs.values():
+                reader.frames.pop(STATUS, None)
+            self.arming_since = tick
             self.phase = "arming"
         for side in SIDES:
             _, mode, drives = state[side]
             if any(a and not b for a, b in zip(self.last_drives.get(side, drives), drives, strict=True)):
                 raise InhibitError(f"{side}: drive lost enable")
             self.last_drives[side] = drives
-            if side in self.enabling and not mode:
-                raise InhibitError(f"{side}: mode changed during enable")
+            if (side in self.enabling or side + "follower" in self.recovery.requested) and not mode:
+                raise InhibitError(f"{side}: mode changed during arming")
         if any(not state[s][1] or s not in self.mode_requested for s in SIDES):
             for side in SIDES:
+                if side in self.mode_requested and state[side][1]:
+                    continue
                 if tick - self.mode_requested.get(side, -10) >= 0.2:
                     self.write(side, "MotionCtrl_2", 1, 1, SPEED_RATIO, 0)
                     self.mode_requested[side] = tick
@@ -715,24 +859,25 @@ class Follow:
         for reader in (*self.inputs.values(), *self.outputs.values()):
             reader.read()
         now = time.time()
-        if self.phase == "checking":
-            if not leader_buses_quiet(self.inputs, now, tick - self.started):
-                return
-            # Retire only the transition history. New feedback still stops arming.
-            for reader in self.inputs.values():
-                reader.frames.pop(STATUS, None)
+        if self.phase == "checking" and tick - self.started < ROLE_QUIET_S:
+            return
         state = {}
         for side in SIDES:
             if self.phase in ("arming", "holding", "homing") and STATUS in self.inputs[side].frames:
                 raise InhibitError(f"{side}: unexpected follower feedback on leader bus")
-            state[side] = feedback(side, self.outputs[side].frames, now)
+            state[side] = feedback(
+                side + "follower",
+                self.outputs[side].frames,
+                now,
+                allow_stopped_teach=self.phase == "checking",
+            )
             issue = pose_limit_issue(state[side][0], self.plans[side].limits)
             if issue:
                 label = "左从臂" if side == "left" else "右从臂"
                 raise InhibitError(f"{label} 位置越界。{issue}")
         self.actual = {s: state[s][0] for s in SIDES}
         if self.phase in ("checking", "arming"):
-            self.setup(state, tick)
+            self.setup(state, tick, now)
             return
         for side, (_, mode, drives) in state.items():
             if not mode or not all(drives):
