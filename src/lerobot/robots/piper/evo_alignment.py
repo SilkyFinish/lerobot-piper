@@ -39,6 +39,7 @@ HANDOVER_TIMEOUT_S = 120
 _RECOVERY_SPAN_RAW = 2_000  # Keep feedback stability independent of positioning accuracy.
 POSE_TOLERANCE_RAW = round(POSE_TOLERANCE * 1000)
 _MEASURED_MARGIN_RAW = 3000
+_LEADER_GRIPPER_FEEDBACK_MAX_UM = 85_000  # Measurement only, never a motion target.
 LEADER_INPUT_MARGIN_RAW = 5000  # For incoming teaching data only, never for output.
 _RECHECK_INTERVAL = 0.025
 _RECHECK_BUDGET = 0.60
@@ -263,6 +264,9 @@ def pose_limit_issue(values, limits, *, leader=False):
             lower, upper = leader_joint_bounds(i, lo, hi, margin)
         else:
             lower, upper = lo - margin, hi + margin
+        if leader and i == 6 and (lo, hi) == (0, 70_000):
+            # The 5880 teaching handles can report overtravel after a role switch.
+            upper = _LEADER_GRIPPER_FEEDBACK_MAX_UM
         if not lower <= value <= upper:
             axis, unit = ("夹爪", " mm") if i == 6 else (f"J{i + 1}", "°")
             errors.append(

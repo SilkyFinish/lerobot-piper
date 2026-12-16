@@ -192,7 +192,7 @@ body[data-mode=recording] #start{color:#ffd2c1;background:#432929}
  <div class="between"><h2>当前数据集</h2><button id="new" disabled>新建数据集</button></div>
  <div id="disk"><code id="path"></code></div>
  <details id="post"><summary>数据集回放与打包</summary>
-  <p class="hint">本批录制结束后请先断开设备。首次生成回放时会转换和校验整批数据。原始文件保留在采集机。</p>
+  <p class="hint">保存本段并停止跟随后，保持设备连接即可回放任意已保存的示范。生成期间请等待，完成后可继续追加。整批转换和打包需要先断开设备。</p>
   <div class="exports">
    <label>任务短名<input id="taskName" required maxlength="64" value="piper" pattern="[a-zA-Z0-9_][a-zA-Z0-9_\-]{0,63}"></label>
    <label>第几条<input id="episode" required type="number" min="1" step="1" value="1"></label>
@@ -332,7 +332,7 @@ function controls(){
   const s=current||{}, m=s.mode, take=["recording","review"].includes(m);
   const f=s.follow, on=!!f||!!owner;
   const inspecting=s.diagnostics?.level==="pending"||quickState==="checking";
-  const locked=!online || pending!==null;
+  const locked=!online || pending!==null || !!s.previewing;
   const idle=m==="ready"&&!on;
   el("connect").disabled=locked||on||!["offline","ready"].includes(m);
   el("connect").textContent=m==="offline"?"连接并自检":m==="connecting"?"连接中…":"断开设备";
@@ -348,13 +348,20 @@ function controls(){
   el("discard").disabled=locked||!take||on;
   el("retry").disabled=locked||!take||!s.connected||(on&&!owner);
   el("new").disabled=locked||on||!["offline","ready"].includes(m)||!s.task||quickState==="checking";
-  const post=locked||m!=="offline"||!s.count||on;
-  el("taskName").disabled=post||!!s.export_dir;
-  el("episode").disabled=post;el("episode").max=Math.max(1,s.count||0);
-  el("preview").disabled=post;
-  el("package").disabled=post||!s.replay||!!s.archive;
-  el("replay").hidden=!online||!s.replay||m!=="offline";
-  if(s.replay)el("replay").href="/replay/"+encodeURIComponent(s.replay);
+  const offline=m==="offline";
+  const post=locked||!s.count||on||(!offline&&(!idle||inspecting));
+  const episode=el("episode");
+  episode.disabled=post;
+  episode.max=Math.max(1,s.count||0);
+  el("taskName").disabled=post||!offline||!!s.export_dir;
+  el("preview").disabled=post||!episode.validity.valid;
+  el("preview").textContent=s.previewing?"正在生成第 "+s.previewing+" 条…":offline?"生成回放":"生成单条回放";
+  el("package").disabled=post||!offline||!s.replay||!!s.archive;
+  const replay=el("replay"), file=offline?s.replay:s.saved_replays?.[episode.value];
+  replay.hidden=post||!file;
+  replay.textContent=offline?"打开回放 ↗":"打开第 "+episode.value+" 条回放 ↗";
+  if(file)replay.href="/replay/"+encodeURIComponent(file);
+  else replay.removeAttribute("href");
   el("drive").toggleAttribute("data-on",on);
   for(const op of armOps)el(op).disabled=locked||quickState==="checking"||!canRequest(op,s);
   el("follow").disabled=locked||!canRequest("follow",s);
@@ -407,7 +414,7 @@ function draw(s){
     const p=document.createElement("p"),file=document.createElement("code");
     file.textContent=path;p.append(label+" ",file);output.push(p);
   }
-  if(s.mode==="processing"||s.mode==="offline"&&s.message&&el("post").open){
+  if(s.mode==="processing"||["ready","offline"].includes(s.mode)&&s.message&&el("post").open){
     const msg=document.createElement("p");msg.textContent=s.message;output.push(msg);
   }
   el("files").replaceChildren(...output);
@@ -470,7 +477,7 @@ async function issue(op){
   }
   if(op==="connect"||op==="disconnect"||op==="recheck")report("");
   if(op==="preview"){
-    if((!current.export_dir&&!el("taskName").reportValidity())||!el("episode").reportValidity())return;
+    if((current.mode==="offline"&&!current.export_dir&&!el("taskName").reportValidity())||!el("episode").reportValidity())return;
   }
   const confirmText={package:"已打开回放并核对本批数据，确认在采集机生成压缩包？",retry:current.used_follow?"放弃本段，回到预览并手动重新开启跟随？":"丢弃未保存的本段并立即开始重录？",discard:"放弃当前未保存的片段？",new:"结束当前数据集并创建新任务？已保存的示范将保留。"};
   if(confirmText[op]&&!confirm(confirmText[op]))return;
@@ -493,7 +500,7 @@ async function issue(op){
   try{
     const r=await fetch("/control",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({op,version,home_pose:enabling?target(op,current):undefined,confirmed:motion||op==="package",token:motion?owner:"",task:el("task").value.trim(),
-        verify:op==="save",episode:op==="preview"?Number(el("episode").value)-1:0,task_name:op==="preview"?el("taskName").value.trim():""}),signal:AbortSignal.timeout(5000)});
+        verify:op==="save",episode:op==="preview"?Number(el("episode").value)-1:0,task_name:op==="preview"&&current.mode==="offline"?el("taskName").value.trim():""}),signal:AbortSignal.timeout(5000)});
     if(!r.ok)throw Error("操作未执行，请核对页面状态。");
     if(op==="save"||op==="stop")owner="";
   }catch(e){
@@ -551,6 +558,7 @@ el("armConfirm").onclick=()=>issue(requestedOp);
 el("task").oninput=controls;
 el("connect").onclick=()=>issue(current.mode==="offline"?"connect":"disconnect");
 el("start").onclick=()=>issue(current.mode==="recording"?"stop":"start");
+el("episode").oninput=controls;
 for(const id of ["retry","discard","save","new","recheck","preview","package"])el(id).onclick=()=>issue(id);
 async function poll(){
   try{

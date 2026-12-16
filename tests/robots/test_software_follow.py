@@ -557,6 +557,32 @@ def test_station_home_moves_from_two_different_starts(op):
     assert now > ramp.goal_sent + 0.2
 
 
+@pytest.mark.parametrize("width", [77_280, 85_000])
+def test_leader_gripper_feedback_overtravel_is_read_only(monkeypatch, width):
+    from lerobot.robots.piper import evo_alignment as evo
+
+    pose = (*ZERO[:6], width)
+    home = dict.fromkeys(sf.SIDES, ZERO)
+    worker = evo.LeaderAlignment(lambda: None, lambda: home, home, dict.fromkeys(sf.SIDES, BOUNDS))
+    read = MagicMock(return_value=pose)
+    monkeypatch.setattr(evo, "read_leader", read)
+    for side in sf.SIDES:
+        assert worker._read(side) == pose
+    assert read.call_count == 2
+    assert "夹爪" in sf.pose_limit_issue(pose, BOUNDS)
+    assert evo.gripper_command(width, BOUNDS) == 70_000
+    assert not evo.pose_matches({("left", 6): width / 1000}, {("left", 6): 69.370})
+
+
+def test_leader_gripper_feedback_cap_preserves_other_profiles():
+    issue = sf.pose_limit_issue((*ZERO[:6], 85_001), BOUNDS, leader=True)
+    assert "85.001 mm" in issue and "85.000" in issue
+    narrow = [*BOUNDS[:6], (0, 50_000)]
+    assert sf.pose_limit_issue((*ZERO[:6], 56_000), narrow, leader=True)
+    assert not sf.pose_limit_issue((*ZERO[:6], 73_000), BOUNDS)
+    assert sf.pose_limit_issue((*ZERO[:6], 73_001), BOUNDS)
+
+
 def test_gripper_overtravel_keeps_raw_input_but_checks_bounded_output():
     p = sf.AbsoluteTargets(BOUNDS)
     seed = (*ZERO[:6], 69370)

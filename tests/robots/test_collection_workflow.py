@@ -2,6 +2,7 @@
 
 import struct
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -256,3 +257,92 @@ def test_post_processing_is_scoped_to_current_batch(tmp_path, monkeypatch):
     export.package.assert_called_once_with(rec.export_dir, rec.archive)
     send("new")
     assert not any((rec.archive, rec.export_dir, rec.replay))
+
+
+def test_preview_saved_episode_while_connected(tmp_path, monkeypatch):
+    rec = mc.Recorder(tmp_path / "raw")
+    s = rec.session
+    s.path, s.count, s.task = s.root / "piper_test", 5, "demo"
+    s.path.mkdir(parents=True)
+    monkeypatch.setattr(mc.shutil, "disk_usage", lambda _: SimpleNamespace(free=10 * 1024**3))
+    s.ds = MagicMock()  # Empty appender after discarding a take. It must not be finalized.
+    rec.robot = robot = MagicMock()
+    rec.mode, rec.jpg = "ready", "live"
+    rec.publish()
+    gate = threading.Event()
+
+    def render(root, episode, path, *, expected_count):
+        assert (root, episode, expected_count) == (s.path, 3, 5)
+        assert not path.is_relative_to(s.root)
+        assert gate.wait(5)
+        path.parent.mkdir(parents=True)
+        path.write_text("episode four")
+
+    renderer = MagicMock(side_effect=render)
+    monkeypatch.setitem(
+        sys.modules, "lerobot.datasets.piper_rmbench.preview", SimpleNamespace(render_recording=renderer)
+    )
+    web = TestClient(mc.create_app(rec), base_url=BASE)
+
+    def post(op, **extra):
+        return web.post(
+            "/control", headers={"origin": BASE}, json={"op": op, "version": rec.version, **extra}
+        ).status_code
+
+    try:
+        for mode in ("recording", "review", "saving", "verifying"):
+            rec.mode = mode
+            rec.publish()
+            assert post("preview") == 409
+        rec.mode = "ready"
+        rec.follow = SimpleNamespace(info=lambda: {"phase": "active"})
+        rec.publish()
+        assert post("preview") == 409
+        rec.follow = None
+        rec.publish()
+        assert post("preview", episode=5) == 409
+        assert post("preview", episode=3) == 202
+        rec.handle(rec.commands.get_nowait())
+        assert rec.view["previewing"] == 4 and rec.view["jpg"] == "live"
+        for op in ("start", "new", "preview", "package", "disconnect", "home_preset"):
+            assert post(op) == 409
+        assert post("halt") == 202
+        gate.set()
+        rec.replay_job[2].result(timeout=5)
+        rec.finish_replay()
+        link = "/replay/" + rec.view["saved_replays"]["4"]
+        assert web.get(link).text == "episode four"
+        assert web.get("/replay/unknown.html").status_code == 404
+        assert not rec.view["previewing"] and rec.mode == "ready" and rec.robot is robot
+        assert rec.replay is rec.export_dir is rec.archive is None
+        assert (s.path, s.count, s.task) == (s.root / "piper_test", 5, "demo")
+        assert not s.ds.mock_calls and not robot.mock_calls
+        rec.handle(mc.Command(op="preview", version=rec.version, episode=3))
+        renderer.assert_called_once()
+        assert post("package") == 409
+        assert post("start", task=s.task) == 202
+        rec.handle(rec.commands.get_nowait())
+        assert rec.mode == "recording" and rec.session is s and s.count == 5
+        rec.handle(mc.Command(op="discard", version=rec.version))
+        assert rec.mode == "ready" and web.get(link).status_code == 200
+        rec.handle(mc.Command(op="new", version=rec.version))
+        assert not rec.view["saved_replays"] and web.get(link).status_code == 404
+    finally:
+        gate.set()
+        rec.replay_pool.shutdown()
+        web.close()
+
+
+def test_replay_failure_keeps_live_session(tmp_path, monkeypatch):
+    rec = mc.Recorder(tmp_path / "raw")
+    rec.session.path, rec.session.count = rec.session.root / "batch", 1
+    rec.robot, rec.mode = MagicMock(), "ready"
+    renderer = MagicMock(side_effect=ValueError("bad video"))
+    monkeypatch.setitem(
+        sys.modules, "lerobot.datasets.piper_rmbench.preview", SimpleNamespace(render_recording=renderer)
+    )
+    rec.handle(mc.Command(op="preview", version=0))
+    rec.replay_pool.shutdown()
+    rec.finish_replay()
+    assert rec.mode == "ready" and rec.session.count == 1
+    assert "bad video" in rec.message and not rec.view["previewing"] and not rec.saved_replays

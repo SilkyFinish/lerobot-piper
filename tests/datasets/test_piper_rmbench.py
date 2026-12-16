@@ -25,7 +25,7 @@ from lerobot.datasets.piper_rmbench.portable.piper_contract import (
     vectors,
     write_json,
 )
-from lerobot.datasets.piper_rmbench.preview import render
+from lerobot.datasets.piper_rmbench.preview import render, render_recording
 
 
 def parquet(path, rows):
@@ -135,6 +135,26 @@ def test_long_trajectory_statistics_match_across_memory_layouts():
             assert stats[key]["mean"][6] == pytest.approx(p, abs=1e-12)
             assert stats[key]["std"][6] == pytest.approx(np.sqrt(p * (1 - p)), abs=1e-12)
             assert stats[key]["std"][13] == 0
+
+
+def test_preview_saved_dual_episode_is_read_only(tmp_path):
+    src = recording(tmp_path / "source", dual=True)
+    before = {p: p.read_bytes() for p in src.rglob("*") if p.is_file()}
+    output = tmp_path / "preview.html"
+    with pytest.raises(ValueError, match="outside"):
+        render_recording(src, 1, src / "bad.html", expected_count=3)
+    for episode, count in ((-1, 3), (3, 3), (1, 2)):
+        with pytest.raises(ValueError):
+            render_recording(src, episode, output, expected_count=count)
+    render_recording(src, 1, output, expected_count=3)
+    payload = output.read_text(encoding="utf-8").split("names,ep,fps}=", 1)[1].split(";", 1)[0]
+    data = json.loads(payload)
+    assert data["ep"] == 1 and len(data["names"]) == 14
+    assert len(data["frames"]) == len(data["s"]) == len(data["a"]) == len(data["t"]) == 10
+    assert data["s"][0][0] == pytest.approx(1.0)
+    with pytest.raises(FileExistsError):
+        render_recording(src, 2, output, expected_count=3)
+    assert before == {p: p.read_bytes() for p in src.rglob("*") if p.is_file()}
 
 
 def test_conversion(tmp_path):

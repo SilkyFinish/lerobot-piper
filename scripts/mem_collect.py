@@ -9,6 +9,7 @@ import re
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -174,6 +175,13 @@ def verify_latest(session):
         raise ValueError("视频与关节帧数不符")
 
 
+def render_saved_episode(path, episode, output, count):
+    # Import the media stack in the worker too, so failures leave camera capture running.
+    from lerobot.datasets.piper_rmbench.preview import render_recording
+
+    render_recording(path, episode, output, expected_count=count)
+
+
 class Command(BaseModel):
     op: str
     home_pose: tuple[int, ...] = Field(default=(), max_length=7)
@@ -231,6 +239,9 @@ class Recorder:
         self.joints = []
         self.check = self.diagnostics = None
         self.export_dir = self.replay = self.archive = None
+        self.replay_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="saved-replay")
+        self.replay_job = None
+        self.saved_replays = {}
         self.publish()
 
     def end_check(self):
@@ -245,6 +256,40 @@ class Recorder:
             root = self.session.root
             self.check = StationCheck(root, MOUNT if root == ROOT else None, HOME_POSE, SERIAL)
             self.diagnostics = self.check.result()
+
+    def begin_replay(self, episode):
+        session = self.session
+        if self.mode != "ready" or self.robot is None or self.follow is not None or self.check is not None:
+            raise ValueError("请在自检完成、跟随停止后生成单条回放")
+        if not session.path or not 0 <= episode < session.count:
+            raise ValueError("请选择已保存的示范")
+        if session.root == ROOT and not MOUNT.is_mount():
+            raise ValueError("数据盘未挂载")
+        number = episode + 1
+        if number in self.saved_replays and self.saved_replays[number].is_file():
+            self.message = f"第 {number} 条回放已就绪"
+            return
+        output = session.root.parent / "previews" / session.path.name / f"ep{number}_{uuid4().hex}.html"
+        # The worker receives immutable file locations, never the live Session or robot.
+        future = self.replay_pool.submit(render_saved_episode, session.path, episode, output, session.count)
+        self.replay_job = number, output, future
+        self.message = f"正在生成第 {number} 条回放，实时预览保持连接…"
+
+    def finish_replay(self):
+        if not self.replay_job or not self.replay_job[2].done():
+            return
+        number, output, future = self.replay_job
+        self.replay_job = None
+        try:
+            future.result()
+        except Exception as exc:
+            logging.exception("Saved episode replay failed")
+            self.message = f"第 {number} 条回放生成失败。{str(exc)[:250]}"
+        else:
+            self.saved_replays = {**self.saved_replays, number: output}
+            self.message = f"第 {number} 条回放已就绪，可打开核对或继续采集"
+        self.version += 1
+        self.publish()
 
     def process_dataset(self, cmd):
         # Only the current finalized session is accepted. No paths come from HTTP.
@@ -336,6 +381,8 @@ class Recorder:
             "diagnostics": self.diagnostics,
             "export_dir": str(self.export_dir or ""),
             "replay": self.replay.name if self.replay else "",
+            "previewing": self.replay_job[0] if self.replay_job else None,
+            "saved_replays": {str(n): path.name for n, path in self.saved_replays.items()},
             "archive": str(self.archive or ""),
             "home_pose": HOME_POSE,  # Older clients only offer the preset.
             "home_targets": HOME_TARGETS,
@@ -380,7 +427,7 @@ class Recorder:
         self.jpg, self.joints, self.fps = "", [], 0
 
     def handle(self, cmd):
-        if cmd.version != self.version:
+        if cmd.version != self.version or self.replay_job is not None:
             if cmd.op in CONTROL_GOALS:
                 self.lease.revoke()
             return
@@ -417,6 +464,8 @@ class Recorder:
                 self.message = f"跟随未开启。{exc}"
         elif op == "recheck" and self.mode == "ready" and self.follow is None:
             self.begin_check()
+        elif op == "preview" and self.mode == "ready":
+            self.begin_replay(cmd.episode)
         elif op in ("preview", "package"):
             self.process_dataset(cmd)
         elif op == "connect" and self.mode == "offline":
@@ -435,6 +484,7 @@ class Recorder:
         elif op == "new" and self.mode in ("ready", "offline"):
             s.close()
             self.session = Session(s.root)
+            self.saved_replays = {}
             self.export_dir = self.replay = self.archive = None
             self.elapsed = 0
         elif op == "start" and self.mode == "ready":
@@ -590,6 +640,7 @@ class Recorder:
                                 raise
                             self.message = str(exc)
                             self.publish()
+                    self.finish_replay()
                     if self.robot is None:
                         last = deadline = time.monotonic()
                         samples = 0
@@ -626,6 +677,7 @@ class Recorder:
                     self.publish()
         finally:
             self.release()
+            self.replay_pool.shutdown(wait=True)
             self.session.close()
 
 
@@ -662,8 +714,9 @@ def create_app(recorder):
 
     @app.get("/replay/{filename}")
     def replay(filename: str):
-        path = recorder.replay
-        if not path or path.name != filename or not path.is_file():
+        allowed = [recorder.replay, *recorder.saved_replays.values()]
+        path = next((p for p in allowed if p and p.name == filename), None)
+        if not path or path.is_symlink() or not path.is_file():
             raise HTTPException(404, "回放不可用，请重新生成")
         return FileResponse(
             path, media_type="text/html", headers={"Content-Security-Policy": "sandbox allow-scripts"}
@@ -688,10 +741,20 @@ def create_app(recorder):
             if not recorder.lease.renew(cmd.token):
                 raise HTTPException(409, "No active control lease")
             return {"accepted": True}
-        if cmd.version != recorder.view["version"]:
+        view = recorder.view
+        if cmd.version != view["version"]:
             raise HTTPException(409, "页面状态已变化")
-        if recorder.view["mode"] in ("saving", "verifying", "processing", "connecting"):
+        if view["previewing"] or view["mode"] in ("saving", "verifying", "processing", "connecting"):
             raise HTTPException(409, "请等待当前操作完成")
+        if cmd.op == "preview" and (
+            view["mode"] not in ("ready", "offline")
+            or view["follow"]
+            or (view.get("diagnostics") or {}).get("level") == "pending"
+            or cmd.episode >= view["count"]
+        ):
+            raise HTTPException(409, "请先保存本段、停止跟随，并选择已保存的示范")
+        if cmd.op == "package" and view["mode"] != "offline":
+            raise HTTPException(409, "整批打包前请先断开设备")
         if cmd.op == "recheck" and (recorder.view["mode"] != "ready" or recorder.view["follow"]):
             raise HTTPException(409, "只能在空闲预览期间重新自检")
         if cmd.op == "follow":

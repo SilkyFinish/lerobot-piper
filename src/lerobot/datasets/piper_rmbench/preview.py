@@ -1,4 +1,4 @@
-"""Offline, standalone HTML inspection of one exported demonstration."""
+"""Offline, standalone HTML inspection of one recorded or exported demonstration."""
 
 import base64
 import json
@@ -27,7 +27,7 @@ button{padding:7px 20px}output{font:14px monospace;display:block;margin:12px 0}
 const {frames,s,a,t,names,ep,fps}=DATA;
 const byId=(id)=>document.getElementById(id);
 const slider=byId('slider'), ctx=byId('plot').getContext('2d');
-byId('ep').textContent=ep;
+byId('ep').textContent=(ep+1)+' (index '+ep+')';
 slider.max=s.length-1;
 ctx.canvas.height=86*names.length+8;
 function show(){
@@ -60,30 +60,65 @@ show();
 </script></html>"""
 
 
-def render(root, episode, output):
+def _check_output(root, output):
     if output.resolve().is_relative_to(root.resolve()) or output.suffix != ".html":
         raise ValueError("Choose an .html file outside the dataset")
+
+
+def render_recording(root, episode, output, *, expected_count):
+    """Read one finalized LeRobot episode without opening a writer or converting the batch."""
+    from .reader import PiperReader
+
+    _check_output(root, output)
+    reader = PiperReader(root, "primary")
+    if len(reader.episodes) != expected_count or not 0 <= episode < expected_count:
+        raise ValueError("磁盘条数与当前批次不一致，或示范序号超出范围")
+    row = reader.episodes[episode]
+    state, action, times, _ = reader.read(row)
+    _write_html(
+        output, episode, reader.motor_names, state, action, times, reader.fps, reader.images(row, times)
+    )
+
+
+def render(root, episode, output):
+    _check_output(root, output)
     names = MOTOR_LAYOUTS[read_json(root / "meta/dataset_info.json")["source_robot"]]
     with h5py.File(root / f"data/episode{episode:06d}.hdf5", "r") as f:
         s, a = (vectors(f, group)[:, : len(names)] for group in ("state", "action"))
         times = f["additional_info/timestamp"][:]
         fps = float(f["additional_info/fps"][()])
         check_series(s, a, times, fps)
-        images = []
-        for rgb in f[RGB]:
-            ok, jpg = cv2.imencode(".jpg", np.ascontiguousarray(rgb[:, :, ::-1]))
-            if not ok:
-                raise ValueError("Preview encoding failed")
-            images.append(base64.b64encode(jpg).decode("ascii"))
+        _write_html(output, episode, names, s, a, times, fps, f[RGB])
+
+
+def _write_html(output, episode, names, state, action, times, fps, frames):
     data = {
-        "s": s.tolist(),
-        "a": a.tolist(),
-        "frames": images,
+        "s": state.tolist(),
+        "a": action.tolist(),
         "t": times.tolist(),
         "fps": fps,
         "names": names,
         "ep": episode,
     }
+    # Stream the JPEGs so previewing a long take does not allocate multiple copies of the video.
+    before, after = PAGE.split("=DATA;")
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as handle:
-        handle.write(PAGE.replace("=DATA;", "=" + json.dumps(data, allow_nan=False) + ";"))
+        try:
+            handle.write(before + "=" + json.dumps(data, allow_nan=False)[:-1] + ',"frames":[')
+            count = 0
+            for rgb in frames:
+                ok, jpg = cv2.imencode(".jpg", np.ascontiguousarray(rgb[:, :, ::-1]))
+                if not ok:
+                    raise ValueError("Preview encoding failed")
+                if count:
+                    handle.write(",")
+                handle.write('"' + base64.b64encode(jpg).decode("ascii") + '"')
+                count += 1
+            if count != len(times):
+                raise ValueError("Video/state length mismatch")
+            handle.write("]};" + after)
+        except Exception:
+            handle.close()
+            output.unlink(missing_ok=True)
+            raise
