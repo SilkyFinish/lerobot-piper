@@ -18,6 +18,16 @@ FIELDS = {
 }
 CONTRACT = "aloha_absolute_joint_14"
 VERSION = "piper_head_v1"
+MM_VERSION = "piper_head_v2"
+MAX_GRIPPER_MM = 85.0
+
+
+def format_version(unit):
+    if unit not in ("binary", "mm"):
+        raise ValueError(f"Unknown gripper unit: {unit}")
+    return MM_VERSION if unit == "mm" else VERSION
+
+
 RGB = "vision/cam_head/colors"
 
 
@@ -38,15 +48,22 @@ def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def check_series(state, action, times, fps):
+def check_series(state, action, times, fps, gripper_unit="binary"):
     n = len(state)
     if n < 2 or state.shape not in ((n, 7), (n, 14)) or action.shape != state.shape:
         raise ValueError("Expected at least two Piper rows of shape [T,7] or [T,14]")
     if times.shape != (n,) or not np.allclose(times, np.arange(n) / fps, rtol=0, atol=1e-4):
         raise ValueError("Expected LeRobot timestamps frame_index / fps")
+    format_version(gripper_unit)
     for array in (state, action):
-        if not np.isfinite(array).all() or not np.isin(array[:, 6::7], [0, 1]).all():
-            raise ValueError("Non-finite joint values or non-binary Piper gripper")
+        if not np.isfinite(array).all():
+            raise ValueError("Non-finite joint or gripper value")
+        grips = array[:, 6::7]
+        if gripper_unit == "mm":
+            if np.any((grips < 0) | (grips > MAX_GRIPPER_MM)):
+                raise ValueError("Gripper feedback outside 0–85 mm")
+        elif not np.isin(grips, [0, 1]).all():
+            raise ValueError("Expected binary Piper gripper")
     error = float(np.abs(action[:-1] - state[1:]).max())
     if error > 1e-6:
         raise ValueError(f"Expected external recording action[t] = state[t+1], error={error:g}")
@@ -74,7 +91,7 @@ def vectors(handle, group):
     return np.concatenate([handle[f"{group}/{field}"][:] for field in FIELDS], axis=1)
 
 
-def statistics(arrays, train_ids, fps, robot_type="piper"):
+def statistics(arrays, train_ids, fps, robot_type="piper", gripper_unit="binary"):
     names = MOTOR_LAYOUTS[robot_type]
     stats = {}
     for key in ("observation.state", "action"):
@@ -99,7 +116,7 @@ def statistics(arrays, train_ids, fps, robot_type="piper"):
         "normalization": {"action": "QUANTILE", "state": "QUANTILE", "clip_values": False},
         "stats": stats,
         "metadata": {
-            "benchmark": VERSION,
+            "benchmark": format_version(gripper_unit),
             "action_contract": CONTRACT,
             "robot": robot_type,
             "statistics_source_episodes": train_ids,
@@ -108,8 +125,11 @@ def statistics(arrays, train_ids, fps, robot_type="piper"):
             "active_indices": list(range(len(names))),
             "inactive_fill": None if robot_type == "bi_piper" else 0,
             "gripper_indices": [6, 13],
-            "gripper_range": [0, 1],
-            "gripper_open": 1,
+            **(
+                {"gripper_range": [0, MAX_GRIPPER_MM], "gripper_unit": "mm"}
+                if gripper_unit == "mm"
+                else {"gripper_range": [0, 1], "gripper_open": 1}
+            ),
             "camera_order": ["cam_head"],
             "fps": fps,
             "image_transform": "stretch224_rgb",
@@ -150,7 +170,9 @@ def validate(root, *, decode=True):
     info = read_json(root / "meta/dataset_info.json")
     splits = read_json(root / "meta/split.json")
     ids = splits["train"] + splits["val"]
-    if info["format"] != VERSION or not splits["train"] or sorted(ids) != list(range(info["episodes"])):
+    unit = info.get("gripper_unit", "binary")
+    version = format_version(unit)
+    if info["format"] != version or not splits["train"] or sorted(ids) != list(range(info["episodes"])):
         raise ValueError("Invalid format, incomplete or overlapping splits")
     robot_type = info["source_robot"]
     if robot_type not in MOTOR_LAYOUTS:
@@ -167,6 +189,7 @@ def validate(root, *, decode=True):
         m = read_json(folder / "manifest.template.json")
         if (
             m["action_contract"] != CONTRACT
+            or m.get("gripper_unit", "binary") != unit
             or m["split"] != split
             or m["task"] != info["task"]
             or m["codec_path"] != "tools/decode_image_bit.py"
@@ -189,7 +212,8 @@ def validate(root, *, decode=True):
                 raise ValueError(f"Invalid episode row: {i}")
             with h5py.File(root / row["path"], "r") as f:
                 if (
-                    f["data_format_version"].asstr()[()] != VERSION
+                    f["data_format_version"].asstr()[()] != version
+                    or f.attrs.get("gripper_unit", "binary") != unit
                     or f["additional_info/source_episode"][()] != i
                     or f["additional_info/fps"][()] != info["fps"]
                     or not np.array_equal(f["additional_info/frame_index"][:], np.arange(n))
@@ -204,7 +228,7 @@ def validate(root, *, decode=True):
                 if state[:, width:].any() or action[:, width:].any():
                     raise ValueError(f"Nonzero padding: {i}")
                 check_series(
-                    state[:, :width], action[:, :width], f["additional_info/timestamp"][:], info["fps"]
+                    state[:, :width], action[:, :width], f["additional_info/timestamp"][:], info["fps"], unit
                 )
                 images = f[RGB]
                 if images.shape != (n, 240, 320, 3) or images.dtype != np.uint8:
@@ -215,7 +239,7 @@ def validate(root, *, decode=True):
                 if split == "train":
                     train[i] = {"observation.state": state, "action": action}
                 total += n
-    expected = statistics(train, splits["train"], info["fps"], robot_type)
+    expected = statistics(train, splits["train"], info["fps"], robot_type, unit)
     saved = read_json(root / "prepared/train/dataset_stats.json")
     for key, values in expected.pop("stats").items():
         for stat, value in values.items():

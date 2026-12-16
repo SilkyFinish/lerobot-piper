@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import pyarrow.parquet as pq
 
-from .portable.piper_contract import MOTOR_LAYOUTS, check_series
+from .portable.piper_contract import MOTOR_LAYOUTS, check_series, format_version
 
 
 def local_path(root: Path, pattern: str, episode: dict, prefix: str, key: str = "") -> Path:
@@ -30,6 +30,8 @@ class PiperReader:
         self.root = root.resolve()
         info = json.loads((self.root / "meta/info.json").read_text(encoding="utf-8"))
         self.robot_type = info["robot_type"]
+        self.gripper_unit = info.get("piper_gripper_unit", "binary")
+        self.export_version = format_version(self.gripper_unit)
         if info["codebase_version"] != "v3.0" or self.robot_type not in MOTOR_LAYOUTS:
             raise ValueError("Expected a Piper LeRobot v3.0 recording")
         self.motor_names = MOTOR_LAYOUTS[self.robot_type]
@@ -100,7 +102,7 @@ class PiperReader:
         state, action = [
             np.asarray(table[k].to_pylist(), dtype=np.float32)[:, order] for k, order in self.indices.items()
         ]
-        check_series(state, action, times, self.fps)
+        check_series(state, action, times, self.fps, self.gripper_unit)
         return state, action, times, self.tasks[task_ids[0]]
 
     def images(self, episode, times):

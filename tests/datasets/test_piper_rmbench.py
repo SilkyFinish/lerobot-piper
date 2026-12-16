@@ -33,7 +33,7 @@ def parquet(path, rows):
     pq.write_table(pa.Table.from_pylist(rows), path)
 
 
-def recording(root, lengths=(8, 10, 9), defect=None, dual=False):
+def recording(root, lengths=(8, 10, 9), defect=None, dual=False, mm=False):
     names = DUAL_MOTOR_NAMES if dual else MOTOR_NAMES
     key = "observation.images.primary"
     shard = "chunk-000/file-000"
@@ -45,6 +45,7 @@ def recording(root, lengths=(8, 10, 9), defect=None, dual=False):
         root / "meta/info.json",
         {
             "codebase_version": "v3.0",
+            **({"piper_gripper_unit": "mm"} if mm else {}),
             "robot_type": "bi_piper" if dual else "piper",
             "fps": fps,
             "total_episodes": len(lengths),
@@ -87,6 +88,9 @@ def recording(root, lengths=(8, 10, 9), defect=None, dual=False):
                 if dual:
                     q.extend([-x - 1 for x in q[:6]] + [1 - q[6]])
                     a.extend([-x - 1 for x in a[:6]] + [1 - a[6]])
+                if mm:
+                    q[6], q[13] = 69.37 - i * 2.75, 45.125 + i * 0.5
+                    a[6], a[13] = 69.37 - (i + 1) * 2.75, 45.125 + (i + 1) * 0.5
                 if ep == 0 and i == 0:
                     if defect == "right_alignment":
                         a[7] += 1
@@ -266,3 +270,27 @@ def test_dual_cannot_fall_back_to_zero_padding(tmp_path):
     write_json(src / "meta/info.json", info)
     with pytest.raises(ValueError, match="bi_piper"):
         convert(src, tmp_path / "failed", "test")
+
+
+def test_mm_export_replay_and_legacy_isolation(tmp_path):
+    src = recording(tmp_path / "source", dual=True, mm=True)
+    render_recording(src, 1, tmp_path / "live.html", expected_count=3)
+    assert 'gripperUnit="mm"' in (tmp_path / "live.html").read_text(encoding="utf-8")
+    dest = tmp_path / "mm"
+    info = convert(src, dest, "cake")
+    assert info["format"] == "piper_head_v2" and validate(dest)["gripper_unit"] == "mm"
+    with h5py.File(dest / "data/episode000000.hdf5", "r") as h:
+        assert h.attrs["gripper_unit"] == "mm"
+        x, y = vectors(h, "state"), vectors(h, "action")
+        np.testing.assert_allclose(x[0, [6, 13]], [69.37, 45.125])
+        np.testing.assert_allclose(y[0, [6, 13]], [66.62, 45.625])
+        np.testing.assert_array_equal(y[:-1], x[1:])
+    render(dest, 0, tmp_path / "converted.html")
+    assert 'gripperUnit="mm"' in (tmp_path / "converted.html").read_text(encoding="utf-8")
+    meta = read_json(dest / "prepared/train/dataset_stats.json")["metadata"]
+    assert meta["gripper_unit"] == "mm" and meta["gripper_range"] == [0, 85]
+    raw = read_json(src / "meta/info.json")
+    raw.pop("piper_gripper_unit")
+    write_json(src / "meta/info.json", raw)
+    with pytest.raises(ValueError, match="binary"):
+        convert(src, tmp_path / "invalid", "cake")

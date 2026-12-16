@@ -48,7 +48,8 @@ class PiperConfig(RobotConfig):
     move_spd_rate_ctrl: int = 100
     is_mit_mode: int = 0x00
 
-    # LeRobot exposes the gripper as binary: 0.0 = closed, 1.0 = open.
+    # Millimetre feedback is opt-in for passive capture. Legacy controllers use binary commands.
+    gripper_feedback_mm: bool = False
     # Piper SDK gripper positions are sent/read in 0.001 mm.
     gripper_closed_position: int = 0
     gripper_open_position: int = 80_000
@@ -88,6 +89,7 @@ class BiPiperConfig(RobotConfig):
     right_can_name: str = "can1"
     use_external_commands: bool = True
     record_external_actions: bool = True
+    gripper_feedback_mm: bool = False
     gripper_open_threshold: int = 40_000
     feedback_timeout_s: float = 1.0
     cameras: dict[str, CameraConfig] = field(default_factory=default_piper_cameras)

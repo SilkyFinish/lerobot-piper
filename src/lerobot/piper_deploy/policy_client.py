@@ -49,7 +49,7 @@ def _decode(obj):
     return np.frombuffer(obj[b"data"], dtype="<f4").reshape(HORIZON, 14)
 
 
-def check_actions(actions):
+def check_actions(actions, gripper_unit="binary"):
     if (
         not isinstance(actions, np.ndarray)
         or actions.shape != (HORIZON, 14)
@@ -58,8 +58,11 @@ def check_actions(actions):
     ):
         raise ValueError("策略必须返回有限的 float32[32,14]")
     grips = actions[:, [6, 13]]
-    if np.any((grips < 0) | (grips > 1)):
-        raise ValueError("夹爪预测超出 [0,1]")
+    if gripper_unit not in ("mm", "binary"):
+        raise ValueError("未知夹爪单位")
+    limit = 85 if gripper_unit == "mm" else 1
+    if np.any((grips < 0) | (grips > limit)):
+        raise ValueError(f"夹爪预测超出 [0,{limit}] {gripper_unit}")
     return actions
 
 
@@ -87,6 +90,7 @@ class PolicyClient:
 
     def __init__(self, port, timeout=5.0):
         self.port = port
+        self.gripper_unit = "binary"
         self.timeout = timeout
         self.ws = None
         self.sid = uuid4().hex
@@ -136,7 +140,15 @@ class PolicyClient:
                 or meta.get("action_contract") != CONTRACT
             ):
                 raise ValueError("需要单俯视 v4_moe_bert 服务，不能混用其他策略")
+            self.gripper_unit = schema.get("gripper_unit", "binary")
+            if (
+                self.gripper_unit not in ("binary", "mm")
+                or meta.get("gripper_unit", self.gripper_unit) != self.gripper_unit
+            ):
+                raise ValueError("模型夹爪单位未知或不一致")
             for key, expected in SCHEMA.items():
+                if key == "gripper_open_value" and self.gripper_unit == "mm":
+                    continue
                 if schema.get(key) != expected:
                     raise ValueError(f"模型输入输出不匹配 {key}={schema.get(key)}")
             needed = ((steps - 1) // EXECUTE) * (EXECUTE // STRIDE) + 1
@@ -163,7 +175,7 @@ class PolicyClient:
         reply = self._request("infer", expected_revision=self.revision, decision_step=step)
         if reply.get("decision_step") != step:
             raise RuntimeError("推理服务返回了过期的预测")
-        return check_actions(reply["actions"])
+        return check_actions(reply["actions"], self.gripper_unit)
 
     def close(self):
         if self.ws is None:

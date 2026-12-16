@@ -21,12 +21,14 @@ button{padding:7px 20px}output{font:14px monospace;display:block;margin:12px 0}
 <main><section><img id="rgb" alt="primary RGB"><input id="slider" type="range" min="0" value="0">
 <button id="toggle">Play</button><output id="status"></output></section>
 <section><span style="color:#79d6ee">State</span> · <span style="color:#ffb663">Action</span>
- &nbsp; Joint angles in rad · gripper 0/1
+ &nbsp; Joint angles in rad · gripper <span id="unit"></span>
 <canvas width="620" id="plot"></canvas></section></main>
 <script>
 const {frames,s,a,t,names,ep,fps}=DATA;
+const gripperUnit=GRIP_UNIT;
 const byId=(id)=>document.getElementById(id);
 const slider=byId('slider'), ctx=byId('plot').getContext('2d');
+byId('unit').textContent=gripperUnit;
 byId('ep').textContent=(ep+1)+' (index '+ep+')';
 slider.max=s.length-1;
 ctx.canvas.height=86*names.length+8;
@@ -76,7 +78,15 @@ def render_recording(root, episode, output, *, expected_count):
     row = reader.episodes[episode]
     state, action, times, _ = reader.read(row)
     _write_html(
-        output, episode, reader.motor_names, state, action, times, reader.fps, reader.images(row, times)
+        output,
+        episode,
+        reader.motor_names,
+        state,
+        action,
+        times,
+        reader.fps,
+        reader.images(row, times),
+        reader.gripper_unit,
     )
 
 
@@ -87,11 +97,12 @@ def render(root, episode, output):
         s, a = (vectors(f, group)[:, : len(names)] for group in ("state", "action"))
         times = f["additional_info/timestamp"][:]
         fps = float(f["additional_info/fps"][()])
-        check_series(s, a, times, fps)
-        _write_html(output, episode, names, s, a, times, fps, f[RGB])
+        unit = f.attrs.get("gripper_unit", "binary")
+        check_series(s, a, times, fps, unit)
+        _write_html(output, episode, names, s, a, times, fps, f[RGB], unit)
 
 
-def _write_html(output, episode, names, state, action, times, fps, frames):
+def _write_html(output, episode, names, state, action, times, fps, frames, unit):
     data = {
         "s": state.tolist(),
         "a": action.tolist(),
@@ -101,7 +112,7 @@ def _write_html(output, episode, names, state, action, times, fps, frames):
         "ep": episode,
     }
     # Stream the JPEGs so previewing a long take does not allocate multiple copies of the video.
-    before, after = PAGE.split("=DATA;")
+    before, after = PAGE.replace("GRIP_UNIT", json.dumps("mm" if unit == "mm" else "0/1")).split("=DATA;")
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as handle:
         try:

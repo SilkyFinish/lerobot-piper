@@ -198,6 +198,10 @@ class Piper(Robot):
         message = self.piper.GetArmGripperMsgs()
         self._check_feedback(message, "gripper")
         gripper_state = message.gripper_state
+        if self.config.gripper_feedback_mm:
+            if not self.config.use_external_commands:
+                raise ValueError("Millimetre feedback requires a passive Piper reader")
+            return {f"{PIPER_GRIPPER}.pos": gripper_state.grippers_angle / 1000.0}
         threshold = self.config.gripper_open_threshold
         if threshold is None:
             threshold = (self.config.gripper_closed_position + self.config.gripper_open_position) // 2

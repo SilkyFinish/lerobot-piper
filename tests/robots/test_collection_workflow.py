@@ -346,3 +346,153 @@ def test_replay_failure_keeps_live_session(tmp_path, monkeypatch):
     rec.finish_replay()
     assert rec.mode == "ready" and rec.session.count == 1
     assert "bad video" in rec.message and not rec.view["previewing"] and not rec.saved_replays
+
+
+@pytest.mark.parametrize("finish", ["save", "discard", "halt", "verify", "lost", "check"])
+def test_foreground_session_cycles_only_after_deliberate_take(tmp_path, monkeypatch, finish):
+    token = "cycle-session-123456789012345"
+    rec = mc.Recorder(tmp_path, factory=MagicMock())
+    rec.robot = MagicMock()
+    rec.mode, rec.jpg = "ready", "frame"
+    rec.publish()
+    sess = rec.session
+    controllers = []
+
+    def prepare(robot, task):
+        sess.task = task
+        sess.frames = 0
+        sess.ds = MagicMock()
+
+    monkeypatch.setattr(sess, "start", prepare)
+
+    def checks():
+        rec.diagnostics = {"level": "error" if finish == "check" and controllers else "ok"}
+
+    monkeypatch.setattr(rec, "begin_check", checks)
+
+    def make_follow(robot, lease, key, home):
+        assert key == token and home == mc.HOME_POSE
+        lease.check(key, require_pulse=True)
+        ctrl = MagicMock(phase="sync")
+        ctrl.info.side_effect = lambda: {"phase": ctrl.phase}
+        ctrl.alignment.stage = "aligned"
+        ctrl.alignment.approved.is_set.return_value = False
+        ctrl.confirm.side_effect = lambda _: setattr(ctrl, "phase", "active")
+        ctrl.step.side_effect = lambda: lease.check(key)
+        controllers.append(ctrl)
+        return ctrl
+
+    monkeypatch.setattr(mc, "Follow", make_follow)
+
+    def verify(s):
+        assert s.count == 1 and rec.follow is None
+        if finish == "halt":
+            rec.lease.revoke()
+        if finish == "verify":
+            raise ValueError("bad video")
+
+    monkeypatch.setattr(mc, "verify_latest", verify)
+    rec.robot.action_features = list(range(14))
+    rec.robot.get_observation.return_value = {
+        **dict.fromkeys(range(14), 0.0),
+        "primary": np.zeros((480, 640, 3), dtype=np.uint8),
+    }
+    web = TestClient(mc.create_app(rec), base_url=BASE)
+
+    def post(op, key=token, expected=202, **kw):
+        data = dict(
+            op=op,
+            version=rec.version,
+            task="cake",
+            token=key,
+            continuous=op in ("start", "save", "discard"),
+            **kw,
+        )
+        assert web.post("/control", headers={"origin": BASE}, json=data).status_code == expected
+        if expected == 202 and op not in ("pulse", "halt"):
+            rec.handle(rec.commands.get_nowait())
+
+    try:
+        post("continuous", confirmed=True, home_pose=mc.HOME_POSE)
+        assert rec.mode == "preparing" and rec.view["continuous"]
+        post("pulse")
+        rec.tick(0, False)
+        rec.publish()
+        controllers[0].confirm.assert_called_once_with(token)
+        post("start", key="x" * 30, expected=409)
+        post("start")
+        assert rec.mode == "recording"
+        sess.frames = 30
+        writer = sess.ds
+        post("discard" if finish == "discard" else "save")
+        controllers[0].close.assert_called_once_with(keep_lease=True)
+        assert rec.session.count == int(finish != "discard")
+        if finish == "discard":
+            writer.clear_episode_buffer.assert_called_once()
+            writer.save_episode.assert_not_called()
+        else:
+            writer.save_episode.assert_called_once()
+        if finish == "lost":
+            post("halt")
+        rec.tick(0, False)
+        rec.publish()
+        if finish in ("save", "discard"):
+            assert rec.mode == "ready" and len(controllers) == 2
+            post("start")
+            assert rec.mode == "recording" and rec.session.task == "cake"
+            post("halt")
+            rec.tick(0, False)
+        else:
+            assert len(controllers) == 1
+        assert not rec.view["continuous"] and rec.follow is None
+        post("start", expected=409)
+    finally:
+        web.close()
+
+
+def test_reject_appending_mm_to_binary_before_writer(tmp_path, monkeypatch):
+    s = mc.Session(tmp_path)
+    s.path = tmp_path / "binary"
+    (s.path / "meta").mkdir(parents=True)
+    (s.path / "meta/info.json").write_text("{}")
+    monkeypatch.setattr(mc.shutil, "disk_usage", lambda _: SimpleNamespace(free=10 * 1024**3))
+    with pytest.raises(ValueError, match="旧批次"):
+        s.start(MagicMock(), "cake")
+    assert s.ds is None
+
+
+def test_continuous_real_writer_roundtrip(tmp_path):
+    """Use the same LeRobot writer with synthetic feedback, including an abandoned middle take."""
+    if not hasattr(mc.LeRobotDataset, "create"):
+        pytest.skip("Run on a station with LeRobot installed")
+    from lerobot.datasets.piper_rmbench.portable.piper_contract import DUAL_MOTOR_NAMES
+    from lerobot.datasets.piper_rmbench.reader import PiperReader
+
+    actions = dict.fromkeys(DUAL_MOTOR_NAMES, float)
+    robot = SimpleNamespace(
+        action_features=actions, observation_features={**actions, "primary": (480, 640, 3)}
+    )
+    session = mc.Session(tmp_path)
+    try:
+        for k in range(3):
+            session.start(robot, "cake")
+            for i in range(13):
+                values = np.zeros(14, dtype=np.float32)
+                values[[0, 7]] = i / 100
+                values[[6, 13]] = 69.37 - i - k, 45.125 + i / 2
+                session.sample(values, np.full((480, 640, 3), 25 * (1 + k) + i, np.uint8))
+            if k == 1:
+                session.discard()
+                continue
+            session.save()
+            assert "mm" in mc.verify_latest(session)
+        reader = PiperReader(session.path, "primary")
+        assert reader.gripper_unit == "mm" and len(reader.episodes) == session.count == 2
+        for e, k in zip(reader.episodes, (0, 2), strict=True):
+            x, y, t, task = reader.read(e)
+            assert x.shape == y.shape == (12, 14) and task == "cake"
+            np.testing.assert_allclose(x[0, [6, 13]], [69.37 - k, 45.125])
+            np.testing.assert_allclose(y[-1, [6, 13]], [57.37 - k, 51.125])
+            assert abs(float(next(reader.images(e, t)).mean()) - 25 * (1 + k)) < 5
+    finally:
+        session.close()

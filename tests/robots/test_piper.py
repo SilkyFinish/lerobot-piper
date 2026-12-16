@@ -298,3 +298,16 @@ def test_piper_record_entrypoint(tmp_path):
     assert not any(x.startswith(("--policy", "--teleop")) for x in args)
     assert run("--dual", PIPER_LEFT_CAN="can1").returncode == 2
     assert run("--duel").returncode == 2
+
+
+def test_dual_mm_feedback_preserves_both_apertures(sdk, primary):
+    robot = make_robot_from_config(
+        BiPiperConfig(left_can_name="can2", right_can_name="can4", gripper_feedback_mm=True)
+    )
+    with robot:
+        for width in (69370, 45125, 39750, 0):
+            sdk[0]._gripper_milli_mm = width
+            sdk[1]._gripper_milli_mm = 32567
+            obs = robot.get_observation()
+            assert obs["left_gripper.pos"] == pytest.approx(width / 1000)
+            assert obs["right_gripper.pos"] == pytest.approx(32.567)

@@ -55,6 +55,7 @@ class Runner:
                 "message": self.note,
                 "jpg": self.jpg,
                 "state": self.state,
+                "prediction_unit": getattr(self.client, "gripper_unit", None),
                 "target": self.predicted,
                 "step": self.step,
                 "steps": self.steps,
@@ -194,6 +195,7 @@ class Runner:
                 return
             self.future.result()
             self.mode, self.future = "running", None
+        unit = self.client.gripper_unit
         if not self.client.connected:
             raise ConnectionError("推理服务连接中断，剩余动作已丢弃")
         if self.future is not None:
@@ -202,12 +204,15 @@ class Runner:
                 raise TimeoutError("模型响应超过 500 ms，已丢弃本轮动作")
             if not self.future.done():
                 return
-            self.actions = check_actions(self.future.result())
+            self.actions = check_actions(self.future.result(), unit)
             self.future = None
             self.ms = round(age * 1000)
             self.queries += 1
         elif self.step % STRIDE == 0:
-            block, self.previous = observation(self.step, rgb, state, self.previous)
+            model_state = state.copy()
+            if unit == "binary":
+                model_state[[6, 13]] = state[[6, 13]] >= 40.0
+            block, self.previous = observation(self.step, rgb, model_state, self.previous)
             self.blocks.append(block)
             if self.step % EXECUTE == 0:
                 self.sent = now
@@ -219,7 +224,7 @@ class Runner:
         self.predicted = action.tolist()
         if self.live:
             self.guard()
-            self.controller.execute(action)
+            self.controller.execute(action, gripper_unit=unit)
         self.step += 1
         if self.step == self.steps:
             self.finish("已到达步数上限，未自动回位")

@@ -15,8 +15,12 @@ KEYS = tuple(f"{s}_{name}.pos" for s in SIDES for name in MOTORS)
 
 def state_vector(obs):
     state = np.array([obs[key] for key in KEYS], dtype=np.float32)
-    if state.shape != (14,) or not np.isfinite(state).all() or not np.isin(state[[6, 13]], [0, 1]).all():
-        raise ValueError("需要 14 维双臂关节反馈和二值夹爪")
+    if (
+        state.shape != (14,)
+        or not np.isfinite(state).all()
+        or np.any((state[[6, 13]] < 0) | (state[[6, 13]] > 85))
+    ):
+        raise ValueError("需要 14 维双臂反馈，夹爪为 0–85 mm")
     return state
 
 
@@ -33,6 +37,7 @@ def make_robot():
             right_can_name="rightfollower",
             cameras={"primary": camera},
             feedback_timeout_s=0.1,
+            gripper_feedback_mm=True,
         )
     )
 
@@ -205,7 +210,7 @@ class PolicyController:
             self._send(self.actual)
             self.phase, self.held = "holding", self.tick
 
-    def execute(self, action):
+    def execute(self, action, *, gripper_unit="binary"):
         if self.phase != "ready" or action.shape != (14,) or not np.isfinite(action).all():
             raise ValueError("未完成回初始位或动作无效")
         poses = {}
@@ -213,9 +218,13 @@ class PolicyController:
             target = action[n * 7 : n * 7 + 7]
             joints = tuple(round(math.degrees(float(x)) * 1000) for x in target[:6])
             limits, previous = self.limits[side], self.last[side]
-            if not 0 <= target[6] <= 1:
-                raise ValueError("夹爪预测超出 [0,1]")
-            endpoint = limits[6][int(target[6] >= 0.5)]
+            if gripper_unit == "mm" and 0 <= target[6] <= 85:
+                lo, hi = limits[6]
+                endpoint = min(hi, max(lo, round(float(target[6]) * 1000)))
+            elif gripper_unit == "binary" and 0 <= target[6] <= 1:
+                endpoint = limits[6][int(target[6] >= 0.5)]
+            else:
+                raise ValueError("夹爪预测超出约定范围")
             step = self.hw.GRIPPER_STEP_UM
             grip = min(previous[6] + step, max(previous[6] - step, endpoint))
             self._validate(side, (*joints, grip))

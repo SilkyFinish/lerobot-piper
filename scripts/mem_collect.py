@@ -63,7 +63,7 @@ HOME_TARGETS = {
     "home_joint_zero": (0,) * 6 + (HOME_POSE[6],),
 }
 # Role-only uses the same validated station profile but never runs the home sequence.
-CONTROL_GOALS = {**HOME_TARGETS, "restore_roles": HOME_POSE}
+CONTROL_GOALS = {**HOME_TARGETS, "restore_roles": HOME_POSE, "continuous": HOME_POSE}
 
 
 def make_robot():
@@ -76,6 +76,7 @@ def make_robot():
             right_can_name="rightfollower",
             use_external_commands=True,
             record_external_actions=True,
+            gripper_feedback_mm=True,
             cameras={"primary": camera},
             feedback_timeout_s=0.5,
         )
@@ -122,12 +123,22 @@ class Session:
                     use_videos=True,
                     **options,
                 )
+                # Persist the unit before the first take and keep it in the metadata writer.
+                from lerobot.datasets.utils import write_info
+
+                self.ds.meta.info["piper_gripper_unit"] = "mm"
+                write_info(self.ds.meta.info, path)
                 self.path = path
                 self.task = task
             else:
-                self.ds = LeRobotDataset("local/" + self.path.name, root=self.path, **options)
-                if self.ds.num_episodes != self.count:
+                info = json.loads((self.path / "meta/info.json").read_text(encoding="utf-8"))
+                if info.get("piper_gripper_unit") != "mm":
+                    raise ValueError("旧批次为二值夹爪，请新建毫米数据集")
+                writer = LeRobotDataset("local/" + self.path.name, root=self.path, **options)
+                if writer.num_episodes != self.count:
+                    writer.finalize()
                     raise RuntimeError("磁盘上的轨迹数已改变，停止追加")
+                self.ds = writer
         self.previous = None
         self.frames = 0
 
@@ -173,6 +184,15 @@ def verify_latest(session):
         raise ValueError("任务描述或双臂字段异常")
     if sum(1 for _ in reader.images(episode, times)) != session.frames:
         raise ValueError("视频与关节帧数不符")
+    if reader.gripper_unit == "mm":
+        widths = np.vstack((state[:, 6::7], action[-1, 6::7]))
+        report = "，".join(
+            f"{label}夹爪 {values.min():.2f}–{values.max():.2f} mm"
+            + ("（几乎无变化）" if np.ptp(values) < 0.1 else "")
+            for label, values in zip(("左", "右"), widths.T, strict=True)
+        )
+        return report
+    return ""
 
 
 def render_saved_episode(path, episode, output, count):
@@ -190,6 +210,7 @@ class Command(BaseModel):
     version: int
     task: str = Field(default="", max_length=300)
     verify: bool = Field(default=False, strict=True)
+    continuous: bool = Field(default=False, strict=True)
     episode: int = Field(default=0, ge=0)
     task_name: str = Field(default="", max_length=64)
 
@@ -219,6 +240,7 @@ class Recorder:
         self.factory = factory
         self.follow = None
         self.home_op = None
+        self.cycle_token = None
         self.lease = Lease()
         self.session = Session(root)
         self.commands = queue.Queue(maxsize=1)
@@ -403,10 +425,13 @@ class Recorder:
             "leaders": self.rates.copy(),
             "targets": self.received,
             "used_follow": self.used_follow,
+            "continuous": self.cycle_token is not None,
+            "gripper_unit": "mm",
             "connected": self.robot is not None,
         }
 
     def stop_follow(self):
+        self.cycle_token = None
         self.lease.revoke()
         self.home_op = None
         if self.follow:
@@ -414,6 +439,44 @@ class Recorder:
             self.follow = None
             for reader in self.preview_inputs.values():
                 reader.frames.clear()
+
+    def prepare_cycle(self, task):
+        """No motion while preparing a writer, draining old feedback and rechecking the station."""
+        self.mode = "preparing"
+        self.publish()
+        try:
+            self.lease.check(self.cycle_token)
+            self.session.start(self.robot, task)
+            self.elapsed = 0
+            self.lease.check(self.cycle_token)
+            if self.factory is make_robot:
+                self.open_preview()
+            self.begin_check()
+        except Exception as exc:
+            self.cancel_cycle(exc)
+
+    def cancel_cycle(self, exc):
+        self.end_check()
+        self.stop_follow()
+        self.mode = "ready" if self.robot else "offline"
+        self.version += 1
+        self.message = (self.message + " " if self.message else "") + f"连续遥操已停止。{exc}"
+        self.publish()
+
+    def advance_cycle(self):
+        try:
+            self.lease.check(self.cycle_token)
+            if self.check is not None:
+                return
+            if (self.diagnostics or {}).get("level") not in ("ok", "wait"):
+                raise InhibitError("自检未通过，请核对设备诊断")
+            self.lease.check(self.cycle_token, require_pulse=True)
+            self.home_op = "home_preset"
+            self.follow = Follow(self.robot, self.lease, self.cycle_token, HOME_POSE)
+            self.mode = "ready"
+            self.publish()
+        except Exception as exc:
+            self.cancel_cycle(exc)
 
     def release(self):
         self.end_check()
@@ -433,8 +496,36 @@ class Recorder:
             return
         self.version += 1
         op, s = cmd.op, self.session
+        cycling = self.cycle_token is not None
+        if cycling or cmd.continuous:
+            # A late keypress must never turn into a standalone recording after stop.
+            if (
+                not cycling
+                or not cmd.continuous
+                or not self.follow
+                or self.follow.phase != "active"
+                or cmd.token != self.cycle_token
+                or not (
+                    (self.mode == "ready" and op == "start")
+                    or (self.mode == "recording" and op in ("save", "discard"))
+                )
+            ):
+                self.publish()
+                return
+            try:
+                self.lease.check(cmd.token, require_pulse=True)
+            except InhibitError:
+                self.publish()
+                return
+            if op == "save" and s.frames < 2:
+                raise ValueError("至少需要两帧数据")
         self.message = ""
-        if op in ("disconnect", "save", "discard", "stop", "new", "retry"):
+        if cycling and op in ("save", "discard"):
+            # Do not run follower control across blocking video finalization or CAN buffers.
+            self.follow.close(keep_lease=True)
+            self.follow = None
+            self.home_op = None
+        elif op in ("disconnect", "save", "discard", "stop", "new", "retry"):
             self.stop_follow()
         if op in CONTROL_GOALS:
             goal = CONTROL_GOALS[op]
@@ -448,6 +539,11 @@ class Recorder:
                 ):
                     raise InhibitError("请在预览页面重新确认回位目标")
                 self.end_check()
+                if op == "continuous":
+                    self.cycle_token = cmd.token
+                    self.prepare_cycle(cmd.task)
+                    self.publish()
+                    return
                 controller = RestoreOnly if op == "restore_roles" else Follow
                 self.follow = controller(self.robot, self.lease, cmd.token, goal)
                 self.home_op = op
@@ -490,7 +586,11 @@ class Recorder:
         elif op == "start" and self.mode == "ready":
             if self.follow and self.follow.phase != "active":
                 raise ValueError("CAN startup in progress")
-            s.start(self.robot, cmd.task)
+            if cycling:
+                if s.ds is None or cmd.task.strip() != s.task:
+                    raise ValueError("当前任务或写入器已变化，请停止遥操并重新检查")
+            else:
+                s.start(self.robot, cmd.task)
             self.end_check()
             self.used_follow = self.follow is not None
             self.start_at = time.monotonic()
@@ -514,6 +614,9 @@ class Recorder:
             s.discard()
             self.elapsed = 0
             self.mode = "ready" if self.robot else "offline"
+            if cycling:
+                self.message = "已放弃本段，保存条数未变"
+                self.prepare_cycle(s.task)
         elif op == "save" and self.mode in ("recording", "review"):
             if s.frames < 2:
                 raise ValueError("至少需要两帧数据")
@@ -522,18 +625,25 @@ class Recorder:
             s.save()
             self.export_dir = self.replay = self.archive = None
             self.message = f"已保存第 {s.count} 条示范，共 {s.frames} 帧"
-            if cmd.verify:
+            if cmd.verify or cycling:
                 self.mode = "verifying"
                 saved = self.message
                 self.message = f"{saved}，正在读回视频与关节数据"
                 self.publish()
                 self.message = saved
                 try:
-                    verify_latest(s)
+                    report = verify_latest(s)
                     self.message += "，视频与双臂数据验收通过"
+                    if report:
+                        self.message += "。" + report
                 except Exception as exc:
+                    self.stop_follow()
                     logging.exception("Saved episode verification failed")
                     self.message += f"。验收失败，请保留原文件并核查。{str(exc)[:200]}"
+            if self.cycle_token is not None:
+                self.prepare_cycle(s.task)
+                self.publish()
+                return
             # Verification may have blocked preview long enough to queue old CAN frames.
             # Reopen the preview listeners only after all control has ended.
             if self.robot is not None and self.factory is make_robot:
@@ -571,9 +681,15 @@ class Recorder:
             if result:
                 self.diagnostics = result
                 self.check = None
+        if self.mode == "preparing":
+            self.advance_cycle()
         if self.follow:
             try:
                 self.follow.step()
+                if self.cycle_token and self.follow.phase == "sync":
+                    alignment = self.follow.alignment
+                    if alignment.stage == "aligned" and not alignment.approved.is_set():
+                        self.follow.confirm(self.cycle_token)
                 if isinstance(self.follow, RestoreOnly) and self.follow.complete:
                     changed = list(self.follow.recovery.requested)
                     self.stop_follow()
@@ -744,8 +860,31 @@ def create_app(recorder):
         view = recorder.view
         if cmd.version != view["version"]:
             raise HTTPException(409, "页面状态已变化")
-        if view["previewing"] or view["mode"] in ("saving", "verifying", "processing", "connecting"):
+        if view["previewing"] or view["mode"] in (
+            "saving",
+            "verifying",
+            "processing",
+            "connecting",
+            "preparing",
+        ):
             raise HTTPException(409, "请等待当前操作完成")
+        if view["continuous"] or cmd.continuous:
+            if not (
+                view["continuous"]
+                and cmd.continuous
+                and (view["follow"] or {}).get("phase") == "active"
+                and (
+                    (cmd.op == "start" and view["mode"] == "ready")
+                    or (cmd.op in ("save", "discard") and view["mode"] == "recording")
+                )
+            ):
+                raise HTTPException(409, "等待跟随就绪后再操作")
+            try:
+                recorder.lease.check(cmd.token, require_pulse=True)
+            except InhibitError as exc:
+                raise HTTPException(409, str(exc)) from None
+        if cmd.op == "continuous" and not cmd.task.strip():
+            raise HTTPException(409, "请先填写任务描述")
         if cmd.op == "preview" and (
             view["mode"] not in ("ready", "offline")
             or view["follow"]

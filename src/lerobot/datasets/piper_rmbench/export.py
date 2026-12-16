@@ -14,7 +14,6 @@ from .portable.piper_contract import (
     CONTRACT,
     FIELDS,
     RGB,
-    VERSION,
     check_series,
     piper_to_rmbench,
     sha256,
@@ -34,7 +33,8 @@ def write_episode(root, source, episode):
     path.parent.mkdir(exist_ok=True)
     arrays = {"observation.state": piper_to_rmbench(state), "action": piper_to_rmbench(action)}
     with h5py.File(path, "x") as f:
-        f["data_format_version"] = VERSION
+        f["data_format_version"] = source.export_version
+        f.attrs["gripper_unit"] = source.gripper_unit
         for group, key in (("state", "observation.state"), ("action", "action")):
             for field, sl in FIELDS.items():
                 f[f"{group}/{field}"] = arrays[key][:, sl]
@@ -60,15 +60,15 @@ def write_episode(root, source, episode):
         "path": path.relative_to(root).as_posix(),
         "sha256": sha256(path),
         "rgb_shapes": {"cam_head": [240, 320, 3]},
-        "data_format_version": VERSION,
-        "next_state_action_max_error": check_series(state, action, times, source.fps),
+        "data_format_version": source.export_version,
+        "next_state_action_max_error": check_series(state, action, times, source.fps, source.gripper_unit),
     }, arrays
 
 
 def write_metadata(root, info, rows, arrays, splits, pts_error):
     tasks = json.dumps({"task_index": 0, "task": info["instruction"]}, ensure_ascii=False) + "\n"
     stats_path = "prepared/train/dataset_stats.json"
-    stats = statistics(arrays, splits["train"], info["fps"], info["source_robot"])
+    stats = statistics(arrays, splits["train"], info["fps"], info["source_robot"], info["gripper_unit"])
     write_json(root / stats_path, stats)
     write_json(root / "meta/split.json", splits)
     write_json(root / "meta/dataset_info.json", info)
@@ -85,6 +85,7 @@ def write_metadata(root, info, rows, arrays, splits, pts_error):
             target / "manifest.template.json",
             {
                 "action_contract": CONTRACT,
+                "gripper_unit": info["gripper_unit"],
                 "task": info["task"],
                 "split": split,
                 "seed": info["seed"],
@@ -154,7 +155,8 @@ def convert(source_dir, output, task_name, camera="primary", train_ratio=0.9, se
         for name in ("decode_image_bit.py", "piper_contract.py", "resolve_paths.py"):
             shutil.copyfile(original / name, tool_dir / name)
         info = {
-            "format": VERSION,
+            "format": source.export_version,
+            "gripper_unit": source.gripper_unit,
             "task": task_name,
             "instruction": rows[0]["instruction"],
             "episodes": count,
@@ -181,6 +183,7 @@ def convert(source_dir, output, task_name, camera="primary", train_ratio=0.9, se
             "Run python tools/resolve_paths.py --output /path/to/new_manifest_folder to bind absolute paths. "
             "Put caches and training runs outside this directory. "
             "In the model repository use a single cam_head and train/meta/tasks.jsonl. "
+            f"Gripper unit: {source.gripper_unit}. "
             f"{layout}Actions already target the next observed joint state. Do not shift again.\n",
             encoding="utf-8",
         )

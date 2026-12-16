@@ -50,7 +50,7 @@ tr.pred{color:var(--teal)}dialog{max-width:min(440px,94vw);color:inherit}dialog:
 <p class="hint">停止会撤销后续指令，机械臂可能继续到达最后目标。网页不能替代硬件急停。暂停后继续会重建策略历史。</p>
 </section>
 </div>
-<section id="telemetry"><div class="bar"><h2>双臂关节与夹爪</h2><small>关节 ° · 夹爪 0 闭 / 1 开</small></div>
+<section id="telemetry"><div class="bar"><h2>双臂关节与夹爪</h2><small>关节 ° · 实测夹爪 mm · 预测 <span id="unit">—</span></small></div>
 <table><thead><tr><th>通道</th><th>J1</th><th>J2</th><th>J3</th><th>J4</th><th>J5</th><th>J6</th><th>夹爪</th></tr></thead><tbody id="rows"></tbody></table></section>
 </main>
 <dialog id="confirm"><h2>确认现场操作</h2><p id="warning"></p><div class="buttons"><button id="cancel" autofocus>取消</button><button id="accept" class="danger">确认</button></div></dialog>
@@ -126,6 +126,7 @@ function render(s){
  for(let side=0;side<2;side++)for(const pred of [false,true]){
   const row=document.createElement('tr');if(pred)row.className='pred';
   row.insertCell().textContent=(side?'右臂':'左臂')+(pred?'预测':'反馈');
+  document.getElementById("unit").textContent=s.prediction_unit==="mm"?"mm":s.prediction_unit==="binary"?"0 闭 / 1 开":"—";
   for(let j=0;j<7;j++){const x=(pred?s.target:s.state)[side*7+j];row.insertCell().textContent=x==null?'—':(j===6?x:x*180/Math.PI).toFixed(2)}
   rows.push(row)
  }

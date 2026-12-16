@@ -51,8 +51,9 @@ python -m lerobot.datasets.piper_rmbench package --dataset "$DATA" --output "$DA
 
 预览在本地浏览器打开，含视频画面和关节曲线，按敏感数据保存。目录和归档都需使用新路径。将一个 tar.zst 传到训练端，保存打包时打印的 SHA-256 以便核对。原始录像、预览、导出包和解析结果都不要提交到公共代码仓库。推荐先验证 3 到 5 条短轨迹。
 
-- 输入为外部主从示范，按 meta/info.json 里的字段名重排关节，依照每段的 Parquet 和视频索引独立定位。旧双相机录像默认只取 primary，可用 --camera 指定另一条流。视频匹配容差为 0.45 帧，拒绝缺帧、时序异常、夹爪非二值和非有限数。
-- 每只手臂的观测是六个绝对关节角（弧度）和夹爪（闭 0、开 1），不支持末端 XYZ + 姿态。action[t] 已经等于下一采样时刻的从臂反馈，禁止再平移。验证 action[:-1] 与 state[1:] 的最大绝对误差不超过 1e-6，最后一个动作原样保存。模型控制的评估录像不满足这个约定。
+- 输入为外部主从示范，按 meta/info.json 里的字段名重排关节，依照每段的 Parquet 和视频索引独立定位。旧双相机录像默认只取 primary，可用 --camera 指定另一条流。视频匹配容差为 0.45 帧，拒绝缺帧、时序异常、夹爪编码不符合数据版本和非有限数。
+- 每只手臂的观测是六个绝对关节角（弧度）和夹爪（网页新批次为连续毫米，旧版为闭 0、开 1），不支持末端 XYZ + 姿态。action[t] 已经等于下一采样时刻的从臂反馈，禁止再平移。验证 action[:-1] 与 state[1:] 的最大绝对误差不超过 1e-6，最后一个动作原样保存。模型控制的评估录像不满足这个约定。
+- 新版网页数据在原始 `meta/info.json` 中标记 `piper_gripper_unit=mm`。导出为 `piper_head_v2`，HDF5 的 `gripper_unit` 属性、manifest 以及统计文件元数据均标明 mm。夹爪保留毫米值。旧数据缺少单位时按原 `piper_head_v1` 二值约定读取。训练前检查接收端支持连续值，不要混用两种统计。推理服务需同样声明毫米单位。
 - HDF5 中 vision/cam_head/colors 为按帧 LZF 压缩的 RGB uint8 [T,240,320,3]，从原图等通道缩放，不翻转。state 和 action 都用 RMBench 的 left_arm_joint_states、left_ee_joint_states、right_arm_joint_states、right_ee_joint_states。双臂数据按左 7 维、右 7 维直接保存，预览和统计覆盖全部 14 维。单臂数据后七维补零，模型原有损失仍计入占位维度。模型输出先反归一化，只有单臂数据才截取前七维。
 - 默认 --train-ratio 0.9 --seed 7，按整条轨迹划分，多条轨迹且比例小于 1 时至少留一条验证，单条或比例为 1 时全用作训练。仅训练集计算 QUANTILE 统计，检查 conversion_report.json 中的有效关节和夹爪分位数退化警告。建议检查夹爪是否完整开合、图像是否重复或延迟。不要混入其它任务。
 - 这是自定义 Piper 格式，缺少官方三视角和仿真元信息。不要使用要求 50 条官方示范的 examples/rmbench/prepare.py。

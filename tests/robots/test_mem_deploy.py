@@ -61,6 +61,7 @@ def server(*, bad_step=False, metadata=None):
         "max_history_blocks": 5,
     }
     meta.update(metadata or {})
+    schema = meta["memory_schema"]
 
     def handler(ws):
         ws.send(packb(meta))
@@ -81,6 +82,8 @@ def server(*, bad_step=False, metadata=None):
                 assert req["expected_revision"] == rev
                 actions = np.repeat(STATE[None, :], 32, axis=0)
                 actions[16:, 0] = 1.23
+                if schema.get("gripper_unit") == "mm":
+                    actions[:, [6, 13]] = [57.375, 42.125]
                 reply.update(decision_step=last * 4 + int(bad_step), actions=actions)
             else:
                 assert req["op"] == "close"
@@ -125,11 +128,22 @@ def test_reject_wrong_policy_capacity_and_ack():
     for metadata in (
         {"protocol": "rmbench_memory_moe_action_v1"},
         {"max_history_blocks": 4},
+        {"memory_schema": dict(SCHEMA, gripper_unit="unknown")},
         {"memory_schema": dict(SCHEMA, cameras=["cam_head", "wrist"])},
     ):
         with server(metadata=metadata) as (port, seen), pytest.raises(ValueError):
             PolicyClient(port).start("pass block", 32)
         assert not seen
+    with (
+        server(metadata={"memory_schema": dict(SCHEMA, gripper_unit="mm")}) as (port, _),
+        contextlib.closing(PolicyClient(port)) as client,
+    ):
+        client.start("pass block", 32)
+        assert client.gripper_unit == "mm"
+        measured = STATE.copy()
+        measured[[6, 13]] = [69.37, 41.5]
+        answer = client.plan([observation(0, RGB, measured, None)[0]], 0)
+        np.testing.assert_allclose(answer[0, [6, 13]], [57.375, 42.125])
     with server(bad_step=True) as (port, _), contextlib.closing(PolicyClient(port)) as client:
         client.start("pass block", 32)
         with pytest.raises(RuntimeError, match="过期"):
@@ -172,7 +186,8 @@ class Controller:
         self.guard = guard
         self.log = []
 
-    def execute(self, action):
+    def execute(self, action, *, gripper_unit="binary"):
+        assert gripper_unit in ("binary", "mm")
         self.guard()
         self.log.append(action.copy())
 
@@ -336,6 +351,10 @@ def test_controller_double_validation_and_units():
     action[7] = np.deg2rad(-1)
     driver.execute(action)
     assert [x[1][0] for x in sent] == [1000, 47000, -1000, 23000]
+    sent.clear()
+    action[[6, 13]] = [45.125, 29.75]
+    driver.execute(action, gripper_unit="mm")
+    assert [x[1][0] for x in sent] == [1000, 45125, -1000, 29750]
 
 
 def test_web_same_origin_and_read_only():
@@ -377,6 +396,7 @@ def test_stop_during_inference_never_delivers_late_result():
     release = threading.Event()
 
     class Slow:
+        gripper_unit = "binary"
         connected = True
 
         def start(self, *args):

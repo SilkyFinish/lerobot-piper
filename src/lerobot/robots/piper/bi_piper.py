@@ -48,6 +48,7 @@ class BiPiper(Robot):
                     use_external_commands=True,
                     record_external_actions=True,
                     piper_init=False,
+                    gripper_feedback_mm=config.gripper_feedback_mm,
                     gripper_open_threshold=config.gripper_open_threshold,
                     feedback_timeout_s=config.feedback_timeout_s,
                 )

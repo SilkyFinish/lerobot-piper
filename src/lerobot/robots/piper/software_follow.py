@@ -689,8 +689,11 @@ class Follow:
             self.stack.close()
             raise
 
-    def close(self):
-        self.lease.revoke()
+    def close(self, *, keep_lease=False):
+        if keep_lease and self.phase != "active":
+            raise InhibitError("Can only pause an active controller between takes")
+        if not keep_lease:
+            self.lease.revoke()
         if self.alignment is not None:
             self.alignment.join()
         self.stack.close()
